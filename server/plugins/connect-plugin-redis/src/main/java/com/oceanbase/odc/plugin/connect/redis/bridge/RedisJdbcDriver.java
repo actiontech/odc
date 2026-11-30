@@ -47,7 +47,7 @@ public class RedisJdbcDriver implements Driver {
             if (!"0".equals(database)) {
                 client.command("SELECT", database);
             }
-            String version = parseVersion(client.command("INFO", "server"));
+            String version = readServerVersion(client);
             return RedisBridgeUtil.newConnection(new RedisSessionContext(client, database, version));
         } catch (Exception e) {
             throw new SQLException("Failed to connect Redis", e);
@@ -74,6 +74,15 @@ public class RedisJdbcDriver implements Driver {
             client.command("SELECT", database);
         }
         return client;
+    }
+
+    private String readServerVersion(RedisClient client) {
+        try {
+            return parseVersion(client.command("INFO", "server"));
+        } catch (Exception ignored) {
+            // Restricted ACL users often cannot run INFO. Version is not required to connect.
+            return "unknown";
+        }
     }
 
     private String parseVersion(Object info) {
