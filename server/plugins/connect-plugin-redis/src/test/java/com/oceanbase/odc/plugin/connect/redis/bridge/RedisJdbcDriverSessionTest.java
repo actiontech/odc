@@ -49,12 +49,35 @@ public class RedisJdbcDriverSessionTest {
         }
     }
 
+    @Test
+    public void connect_whenInfoIsDenied_thenConnectionStillOpens() throws Exception {
+        FakeRedisServer server = new FakeRedisServer(true);
+        try {
+            RedisJdbcDriver driver = new RedisJdbcDriver();
+            Connection connection =
+                    driver.connect("jdbc:redis://127.0.0.1:" + server.getPort() + "/2", new Properties());
+
+            Assert.assertEquals("2", new RedisSessionExtension().getCurrentSchema(connection));
+            Assert.assertEquals("unknown", RedisBridgeUtil.requireContext(connection).getServerVersion());
+            Assert.assertTrue(server.getCommands().contains("INFO server"));
+            connection.close();
+        } finally {
+            server.close();
+        }
+    }
+
     private static class FakeRedisServer implements AutoCloseable {
         private final ServerSocket serverSocket;
         private final List<String> commands = new ArrayList<>();
+        private final boolean denyInfo;
         private volatile boolean closed;
 
         private FakeRedisServer() throws IOException {
+            this(false);
+        }
+
+        private FakeRedisServer(boolean denyInfo) throws IOException {
+            this.denyInfo = denyInfo;
             this.serverSocket = new ServerSocket(0);
             Thread thread = new Thread(new Runnable() {
                 @Override
@@ -87,7 +110,11 @@ public class RedisJdbcDriverSessionTest {
                         }
                         commands.add(join(parts));
                         String command = parts.get(0).toUpperCase();
-                        if ("INFO".equals(command)) {
+                        if ("INFO".equals(command) && denyInfo) {
+                            socket.getOutputStream().write(
+                                    "-NOPERM this user has no permissions to run the 'info' command\r\n"
+                                            .getBytes(StandardCharsets.UTF_8));
+                        } else if ("INFO".equals(command)) {
                             socket.getOutputStream()
                                     .write("$21\r\nredis_version:7.0.0\r\n\r\n".getBytes(StandardCharsets.UTF_8));
                         } else {
