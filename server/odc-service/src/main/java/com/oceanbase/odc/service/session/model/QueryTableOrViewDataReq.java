@@ -26,5 +26,13 @@ public class QueryTableOrViewDataReq {
     @NotBlank
     private String tableOrViewName;
     private Integer queryLimit;
+    /**
+     * Same semantics as {@link SqlAsyncExecuteReq#getPageSize()}.
+     */
+    private Integer pageSize;
+    /**
+     * Same semantics as {@link SqlAsyncExecuteReq#getPageIndex()}.
+     */
+    private Integer pageIndex;
     private boolean addROWID;
 }

@@ -102,6 +102,18 @@ public class SqlExecuteResult {
     private DBResultSetMetaData resultSetMetaData;
     private List<List<Object>> rows = new LinkedList<>();
     private Integer total;
+    /**
+     * Echo of request pageSize when paged fetch is used; null for legacy one-shot fetch.
+     */
+    private Integer pageSize;
+    /**
+     * Echo of 1-based pageIndex when paged fetch is used.
+     */
+    private Integer pageIndex;
+    /**
+     * Whether another page may exist: true when this page returned a full pageSize of rows.
+     */
+    private Boolean hasNext;
     private String traceId;
     private String track;
     private int errorCode = -1;
