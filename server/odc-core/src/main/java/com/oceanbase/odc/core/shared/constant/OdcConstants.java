@@ -21,6 +21,12 @@ import java.util.List;
 public class OdcConstants {
 
     public static final Integer DEFAULT_QUERY_LIMIT = 1000;
+    /**
+     * Result-set page-fetch hard bounds (SQL console / view-table data). Independent of org default
+     * queryLimit (often 1000): page path may fetch up to PAGE_SIZE_MAX when rules are not stricter.
+     */
+    public static final int RESULT_SET_PAGE_SIZE_MIN = 1;
+    public static final int RESULT_SET_PAGE_SIZE_MAX = 2000;
     public static final Integer DEFAULT_QUERY_TIMEOUT_SECONDS = 60;
     /**
      * Admin user name

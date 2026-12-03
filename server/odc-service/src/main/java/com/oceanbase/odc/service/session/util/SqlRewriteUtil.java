@@ -29,6 +29,9 @@ import com.oceanbase.odc.core.session.ConnectionSessionUtil;
 import com.oceanbase.odc.core.shared.constant.DialectType;
 import com.oceanbase.odc.core.shared.constant.OdcConstants;
 import com.oceanbase.odc.core.sql.parser.AbstractSyntaxTree;
+import com.oceanbase.tools.dbbrowser.parser.constant.SqlType;
+import com.oceanbase.tools.dbbrowser.parser.result.BasicResult;
+import com.oceanbase.tools.dbbrowser.parser.result.ParseSqlResult;
 import com.oceanbase.tools.sqlparser.statement.Statement;
 import com.oceanbase.tools.sqlparser.statement.select.ExpressionReference;
 import com.oceanbase.tools.sqlparser.statement.select.FromReference;
@@ -108,21 +111,108 @@ public class SqlRewriteUtil {
         return newSql.toString();
     }
 
+    /**
+     * Whether the user SQL already carries a hard row window (LIMIT / FETCH). Such statements must not
+     * be re-wrapped for paged fetch — keep original filter / order / LIMIT semantics (AC-006).
+     */
+    public static boolean hasUserDefinedRowLimit(AbstractSyntaxTree ast) {
+        if (ast == null) {
+            return false;
+        }
+        try {
+            BasicResult parseResult = ast.getParseResult();
+            if (parseResult instanceof ParseSqlResult) {
+                ParseSqlResult psr = (ParseSqlResult) parseResult;
+                if (psr.isLimitClause() || psr.isFetchClause()) {
+                    return true;
+                }
+            }
+        } catch (Exception e) {
+            // fall through to statement inspection
+        }
+        Statement statement = ast.getStatement();
+        if (!(statement instanceof Select)) {
+            return false;
+        }
+        Select select = (Select) statement;
+        if (select.getLimit() != null || select.getFetch() != null) {
+            return true;
+        }
+        SelectBody body = select.getSelectBody();
+        return body != null && (body.getLimit() != null || body.getFetch() != null);
+    }
+
+    /**
+     * Statements that cannot safely take a paged subquery window (AC-009):
+     * <ul>
+     * <li>R1 — user LIMIT / FETCH (same as {@link #hasUserDefinedRowLimit})</li>
+     * <li>R2 — EXPLAIN</li>
+     * <li>R3 — CALL (stored procedure)</li>
+     * <li>R4 — any known non-SELECT SqlType</li>
+     * </ul>
+     * Unknown / null SqlType is not forced here; {@link #addQueryLimit} still validates via explain.
+     */
+    public static boolean cannotSafelyApplyPageWindow(AbstractSyntaxTree ast) {
+        if (ast == null) {
+            return false;
+        }
+        if (hasUserDefinedRowLimit(ast)) {
+            return true;
+        }
+        try {
+            BasicResult parseResult = ast.getParseResult();
+            if (parseResult == null) {
+                return false;
+            }
+            SqlType sqlType = parseResult.getSqlType();
+            if (sqlType == null || sqlType == SqlType.UNKNOWN) {
+                return false;
+            }
+            // Only bare SELECT (without user LIMIT/FETCH) is pageable.
+            return sqlType != SqlType.SELECT;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     public static String addQueryLimit(@NotEmpty String sql, ConnectionSession session, Long maxRows) {
+        return addQueryLimit(sql, session, 0L, maxRows);
+    }
+
+    /**
+     * Wrap SQL with a row window. {@code offset} is 0-based skip count; {@code maxRows} is page size.
+     * MySQL-family uses {@code LIMIT offset, maxRows}; Oracle-family falls back to first-N only when
+     * offset is 0 (offset&gt;0 left to caller / JDBC skip).
+     */
+    public static String addQueryLimit(@NotEmpty String sql, ConnectionSession session, Long offset, Long maxRows) {
+        long safeOffset = offset == null || offset < 0 ? 0L : offset;
         StringBuilder result = new StringBuilder("select * from (");
         StringBuilder explain = new StringBuilder();
         result.append(sql.endsWith(";") ? sql.substring(0, sql.length() - 1) : sql).append(")");
 
-        if (session.getDialectType() == DialectType.MYSQL) {
+        DialectType dialectType = session.getDialectType();
+        if (dialectType.isMysql() || dialectType.isDoris() || dialectType.isTidb() || dialectType.isGBase8a()) {
             result.append(" as ").append(OdcConstants.ODC_INTERNAL_RESULT_SET);
         }
         switch (session.getDialectType()) {
             case ORACLE:
+                if (safeOffset > 0) {
+                    log.warn("oracle page offset not rewritten via LIMIT wrapper, offset={}", safeOffset);
+                    return sql;
+                }
                 result.append(" where rownum <= ").append(maxRows);
                 explain.append("explain plan for ").append(result);
                 break;
             case OB_ORACLE:
-                if (VersionUtils.isGreaterThanOrEqualsTo(ConnectionSessionUtil.getVersion(session), "2.2.50")) {
+                if (safeOffset > 0) {
+                    if (VersionUtils.isGreaterThanOrEqualsTo(ConnectionSessionUtil.getVersion(session), "2.2.50")) {
+                        result.append(" offset ").append(safeOffset).append(" rows fetch next ")
+                                .append(maxRows).append(" rows only");
+                    } else {
+                        log.warn("ob-oracle page offset unsupported on version, offset={}", safeOffset);
+                        return sql;
+                    }
+                } else if (VersionUtils.isGreaterThanOrEqualsTo(ConnectionSessionUtil.getVersion(session), "2.2.50")) {
                     result.append(" fetch first ").append(maxRows).append(" rows only");
                 } else {
                     result.append(" where rownum <= ").append(maxRows);
@@ -130,7 +220,11 @@ public class SqlRewriteUtil {
                 explain.append("explain ").append(result);
                 break;
             default:
-                result.append(" limit ").append(maxRows);
+                if (safeOffset > 0) {
+                    result.append(" limit ").append(safeOffset).append(", ").append(maxRows);
+                } else {
+                    result.append(" limit ").append(maxRows);
+                }
                 explain.append("explain ").append(result);
         }
 

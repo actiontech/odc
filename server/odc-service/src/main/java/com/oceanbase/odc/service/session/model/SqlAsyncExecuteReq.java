@@ -31,6 +31,19 @@ public class SqlAsyncExecuteReq {
     @NotNull
     private String sql;
     private Integer queryLimit;
+    /**
+     * Result-set page size for paged fetch. When set, overrides {@link #queryLimit} as the window size;
+     * legal range is {@code [1, 2000]}. Null keeps legacy one-shot queryLimit behavior.
+     */
+    private Integer pageSize;
+    /**
+     * 1-based page index. Used with {@link #pageSize}; defaults to 1 when pageSize is set.
+     */
+    private Integer pageIndex;
+    /**
+     * When true, SQL already embeds the page window (e.g. view-table data); skip rewrite in execute.
+     */
+    private Boolean pageWindowApplied;
     private Boolean autoCommit;
     private Boolean split;
     /**

@@ -58,6 +58,7 @@ import com.oceanbase.odc.core.shared.Verify;
 import com.oceanbase.odc.core.shared.constant.DialectType;
 import com.oceanbase.odc.core.shared.constant.ErrorCodes;
 import com.oceanbase.odc.core.shared.constant.LimitMetric;
+import com.oceanbase.odc.core.shared.constant.OdcConstants;
 import com.oceanbase.odc.core.shared.constant.ResourceType;
 import com.oceanbase.odc.core.shared.exception.AccessDeniedException;
 import com.oceanbase.odc.core.shared.exception.BadRequestException;
@@ -134,6 +135,9 @@ public class ConnectConsoleService {
 
     public static final int DEFAULT_GET_RESULT_TIMEOUT_SECONDS = 1;
     public static final String SHOW_TABLE_COLUMN_INFO = "SHOW_TABLE_COLUMN_INFO";
+    public static final String RESULT_SET_PAGE_SIZE = "RESULT_SET_PAGE_SIZE";
+    public static final String RESULT_SET_PAGE_INDEX = "RESULT_SET_PAGE_INDEX";
+    public static final String RESULT_SET_ROW_OFFSET = "RESULT_SET_ROW_OFFSET";
 
     @Autowired
     private ConnectSessionService sessionService;
@@ -232,7 +236,9 @@ public class ConnectConsoleService {
         } else {
             throw new IllegalArgumentException("Unsupported dialect type, " + dialectType);
         }
-        Integer queryLimit = checkQueryLimit(req.getQueryLimit());
+        PageWindow pageWindow = resolvePageWindow(req.getPageSize(), req.getPageIndex(), req.getQueryLimit());
+        Integer queryLimit = pageWindow.queryLimit;
+        long rowOffset = pageWindow.rowOffset;
         sqlBuilder.append("SELECT ");
         if (DialectType.SQL_SERVER == connectionSession.getDialectType()) {
             // SQL Server uses TOP clause
@@ -253,7 +259,12 @@ public class ConnectConsoleService {
         if (DialectType.OB_ORACLE == connectionSession.getDialectType()) {
             String version = ConnectionSessionUtil.getVersion(connectionSession);
             if (VersionUtils.isGreaterThanOrEqualsTo(version, "2.2.50")) {
-                sqlBuilder.append(" FETCH FIRST ").append(queryLimit.toString()).append(" ROWS ONLY");
+                if (rowOffset > 0) {
+                    sqlBuilder.append(" OFFSET ").append(Long.toString(rowOffset)).append(" ROWS FETCH NEXT ")
+                            .append(queryLimit.toString()).append(" ROWS ONLY");
+                } else {
+                    sqlBuilder.append(" FETCH FIRST ").append(queryLimit.toString()).append(" ROWS ONLY");
+                }
             } else {
                 sqlBuilder.append(" WHERE ROWNUM <= ").append(queryLimit.toString());
             }
@@ -266,10 +277,20 @@ public class ConnectConsoleService {
             // Although DB2 11.x has a sql_compat MYSQL mode that accepts LIMIT, the default DB2
             // grammar rejects it with SQLCODE=-104 SQLSTATE=42601. The FETCH FIRST form is portable
             // across DB2 versions and matches what we test against (11.5).
-            sqlBuilder.append(" FETCH FIRST ").append(queryLimit.toString()).append(" ROWS ONLY");
+            if (rowOffset > 0) {
+                sqlBuilder.append(" OFFSET ").append(Long.toString(rowOffset)).append(" ROWS FETCH FIRST ")
+                        .append(queryLimit.toString()).append(" ROWS ONLY");
+            } else {
+                sqlBuilder.append(" FETCH FIRST ").append(queryLimit.toString()).append(" ROWS ONLY");
+            }
         } else if (DialectType.SQL_SERVER != connectionSession.getDialectType()) {
             // SQL Server already uses TOP clause, skip LIMIT
-            sqlBuilder.append(" LIMIT ").append(queryLimit.toString());
+            if (rowOffset > 0) {
+                sqlBuilder.append(" LIMIT ").append(Long.toString(rowOffset)).append(", ")
+                        .append(queryLimit.toString());
+            } else {
+                sqlBuilder.append(" LIMIT ").append(queryLimit.toString());
+            }
         }
 
         SqlAsyncExecuteReq asyncExecuteReq = new SqlAsyncExecuteReq();
@@ -277,6 +298,9 @@ public class ConnectConsoleService {
         // avoid rewrite while execute
         asyncExecuteReq.setAddROWID(false);
         asyncExecuteReq.setQueryLimit(queryLimit);
+        asyncExecuteReq.setPageSize(pageWindow.pageSize);
+        asyncExecuteReq.setPageIndex(pageWindow.pageIndex);
+        asyncExecuteReq.setPageWindowApplied(pageWindow.pageSize != null);
         asyncExecuteReq.setShowTableColumnInfo(true);
         asyncExecuteReq.setContinueExecutionOnError(true);
         asyncExecuteReq.setFullLinkTraceEnabled(false);
@@ -374,12 +398,26 @@ public class ConnectConsoleService {
                     LimitMetric.SQL_STATEMENT_COUNT, sqls.size(), maxSqlStatementCount);
         }
 
-        List<SqlTuple> sqlTuples = generateSqlTuple(sqls, connectionSession, request);
+        PageWindow pageWindow =
+                resolvePageWindow(request.getPageSize(), request.getPageIndex(), request.getQueryLimit());
+        // Paged fetch uses pageSize as the window; keep request fields aligned for interceptors /
+        // rewrite so org default maxQueryLimit=1000 cannot block pageSize=2000 on this path.
+        if (pageWindow.pageSize != null) {
+            request.setPageSize(pageWindow.pageSize);
+            request.setPageIndex(pageWindow.pageIndex);
+            request.setQueryLimit(pageWindow.queryLimit);
+        }
+        List<SqlTuple> sqlTuples = generateSqlTuple(sqls, connectionSession, request, pageWindow);
         SqlAsyncExecuteResp response = SqlAsyncExecuteResp.newSqlAsyncExecuteResp(sqlTuples);
         Map<String, Object> context = new HashMap<>();
         context.put(SHOW_TABLE_COLUMN_INFO, request.getShowTableColumnInfo());
         context.put(SqlCheckInterceptor.NEED_SQL_CHECK_KEY, needSqlRuleCheck);
         context.put(SqlConsoleInterceptor.NEED_SQL_CONSOLE_CHECK, needSqlRuleCheck);
+        if (pageWindow.pageSize != null) {
+            context.put(RESULT_SET_PAGE_SIZE, pageWindow.pageSize);
+            context.put(RESULT_SET_PAGE_INDEX, pageWindow.pageIndex);
+            context.put(RESULT_SET_ROW_OFFSET, pageWindow.rowOffset);
+        }
         AsyncExecuteContext executeContext = new AsyncExecuteContext(sqlTuples, context);
         List<TraceStage> stages = sqlTuples.stream()
                 .map(s -> s.getSqlWatch().start(SqlExecuteStages.SQL_PRE_CHECK))
@@ -398,7 +436,10 @@ public class ConnectConsoleService {
                 }
             }
         }
-        Integer queryLimit = checkQueryLimit(request.getQueryLimit());
+        // Re-apply pageSize after interceptor: SqlConsoleInterceptor may clamp queryLimit to org
+        // max (often 1000); paged path must still honor validated pageSize up to 2000.
+        Integer queryLimit = pageWindow.pageSize != null ? pageWindow.queryLimit
+                : checkQueryLimit(request.getQueryLimit());
         boolean continueExecutionOnError =
                 Objects.nonNull(request.getContinueExecutionOnError()) ? request.getContinueExecutionOnError()
                         : userConfigFacade.isContinueExecutionOnError();
@@ -618,10 +659,11 @@ public class ConnectConsoleService {
 
     /**
      * Rewrite sqls, will do <br>
-     * 1. add ODC_INTERNAL_ROWID query column
+     * 1. add ODC_INTERNAL_ROWID query column <br>
+     * 2. when paged fetch is on, wrap with LIMIT offset, pageSize (MySQL-family) window
      */
     private List<SqlTuple> generateSqlTuple(List<OffsetString> sqls, ConnectionSession session,
-            SqlAsyncExecuteReq request) {
+            SqlAsyncExecuteReq request, PageWindow pageWindow) {
         return sqls.stream().filter(s -> StringUtils.isNotBlank(s.getStr())).map(sql -> {
             TraceWatch traceWatch = new TraceWatch("SQL-EXEC");
             SqlTuple target = SqlTuple.newTuple(sql.getStr(), sql.getStr(), traceWatch, sql.getOffset());
@@ -630,21 +672,53 @@ public class ConnectConsoleService {
             } catch (IOException e) {
                 throw new IllegalStateException(e);
             }
-            if (Objects.isNull(request.getQueryLimit())
-                    || !request.ifAddROWID()
-                    || session.getDialectType() != DialectType.OB_ORACLE) {
-                return target;
-            }
-            try {
-                AbstractSyntaxTree ast = target.getAst();
-                BasicResult result = ast.getParseResult();
-                if (result instanceof ParseSqlResult && ((ParseSqlResult) result).isSupportAddROWID()) {
-                    target = SqlTuple.newTuple(sql.getStr(), rewriteSql(sql.getStr(), session, traceWatch, ast),
-                            traceWatch, sql.getOffset());
-                    target.initAst(new EmptyAstFactory(ast));
+            String executedSql = sql.getStr();
+            if (Objects.nonNull(request.getQueryLimit())
+                    && request.ifAddROWID()
+                    && session.getDialectType() == DialectType.OB_ORACLE) {
+                try {
+                    AbstractSyntaxTree ast = target.getAst();
+                    BasicResult result = ast.getParseResult();
+                    if (result instanceof ParseSqlResult && ((ParseSqlResult) result).isSupportAddROWID()) {
+                        executedSql = rewriteSql(sql.getStr(), session, traceWatch, ast);
+                        target = SqlTuple.newTuple(sql.getStr(), executedSql, traceWatch, sql.getOffset());
+                        target.initAst(new EmptyAstFactory(ast));
+                    }
+                } catch (Exception e) {
+                    // eat exception
                 }
-            } catch (Exception e) {
-                // eat exception
+            }
+            if (pageWindow != null && pageWindow.pageSize != null
+                    && !Boolean.TRUE.equals(request.getPageWindowApplied())) {
+                boolean skipPageRewrite = false;
+                try {
+                    // Unpageable: LIMIT/FETCH, EXPLAIN, CALL, non-SELECT — one-shot, no wrap (AC-009).
+                    skipPageRewrite = SqlRewriteUtil.cannotSafelyApplyPageWindow(target.getAst());
+                } catch (Exception e) {
+                    log.debug("Unable to detect unpageable SQL before page rewrite, errMessage={}",
+                            e.getMessage());
+                }
+                if (skipPageRewrite) {
+                    log.debug("Skip page-window rewrite: statement cannot safely apply page window");
+                } else {
+                    try {
+                        String pagedSql;
+                        try (TraceStage rewritePage = traceWatch.start(SqlExecuteStages.REWRITE_SQL)) {
+                            pagedSql = SqlRewriteUtil.addQueryLimit(executedSql, session, pageWindow.rowOffset,
+                                    pageWindow.queryLimit.longValue());
+                        }
+                        if (!StringUtils.equals(executedSql, pagedSql)) {
+                            target = SqlTuple.newTuple(sql.getStr(), pagedSql, traceWatch, sql.getOffset());
+                            try (TraceStage parsePaged = traceWatch.start(SqlExecuteStages.PARSE_SQL)) {
+                                target.initAst(AbstractSyntaxTreeFactories.getAstFactory(session.getDialectType(), 0));
+                            }
+                        }
+                    } catch (IOException e) {
+                        throw new IllegalStateException(e);
+                    } catch (Exception e) {
+                        log.warn("Failed to rewrite sql for page window, errMessage={}", e.getMessage());
+                    }
+                }
             }
             return target;
         }).collect(Collectors.toList());
@@ -747,7 +821,45 @@ public class ConnectConsoleService {
         } catch (Exception e) {
             result.setWithQueryProfile(false);
         }
+        Object pageSizeObj = cxt.get(RESULT_SET_PAGE_SIZE);
+        if (pageSizeObj instanceof Integer) {
+            Integer pageSize = (Integer) pageSizeObj;
+            result.setPageSize(pageSize);
+            Object pageIndexObj = cxt.get(RESULT_SET_PAGE_INDEX);
+            if (pageIndexObj instanceof Integer) {
+                result.setPageIndex((Integer) pageIndexObj);
+            }
+            // Unpageable origin SQL: one-shot fetch, never advertise another page (AC-009).
+            if (originSqlCannotSafelyApplyPageWindow(generalResult.getSqlTuple(),
+                    connectionSession.getDialectType())) {
+                result.setHasNext(false);
+            } else {
+                int rowCount = result.getRows() == null ? 0 : result.getRows().size();
+                result.setHasNext(rowCount >= pageSize);
+            }
+        }
         return result;
+    }
+
+    /**
+     * Detect unpageable statements on the <em>user</em> SQL (original), not on a page-window rewrite.
+     */
+    private boolean originSqlCannotSafelyApplyPageWindow(SqlTuple tuple, DialectType dialectType) {
+        if (tuple == null || StringUtils.isBlank(tuple.getOriginalSql())) {
+            return false;
+        }
+        try {
+            AbstractSyntaxTree ast;
+            if (StringUtils.equals(tuple.getOriginalSql(), tuple.getExecutedSql())) {
+                ast = tuple.getAst();
+            } else {
+                ast = AbstractSyntaxTreeFactories.getAstFactory(dialectType, 0).buildAst(tuple.getOriginalSql());
+            }
+            return SqlRewriteUtil.cannotSafelyApplyPageWindow(ast);
+        } catch (Exception e) {
+            log.debug("Unable to detect unpageable origin SQL, errMessage={}", e.getMessage());
+            return false;
+        }
     }
 
     private Integer checkQueryLimit(Integer queryLimit) {
@@ -755,6 +867,46 @@ public class ConnectConsoleService {
             queryLimit = organizationConfigUtils.getDefaultQueryLimit();
         }
         return queryLimit;
+    }
+
+    /**
+     * Validate pageSize ∈ [1, 2000] when present; compute 0-based rowOffset from 1-based pageIndex.
+     * When pageSize is null, falls back to legacy queryLimit (org default if unset).
+     */
+    private PageWindow resolvePageWindow(Integer pageSize, Integer pageIndex, Integer queryLimit) {
+        if (pageSize == null) {
+            Integer limit = checkQueryLimit(queryLimit);
+            return new PageWindow(null, null, 0L, limit);
+        }
+        if (pageSize < OdcConstants.RESULT_SET_PAGE_SIZE_MIN
+                || pageSize > OdcConstants.RESULT_SET_PAGE_SIZE_MAX) {
+            throw new BadRequestException(ErrorCodes.BadRequest,
+                    new Object[] {"pageSize must be between " + OdcConstants.RESULT_SET_PAGE_SIZE_MIN
+                            + " and " + OdcConstants.RESULT_SET_PAGE_SIZE_MAX},
+                    "每页行数须在 " + OdcConstants.RESULT_SET_PAGE_SIZE_MIN + "–"
+                            + OdcConstants.RESULT_SET_PAGE_SIZE_MAX + " 之间");
+        }
+        int resolvedIndex = pageIndex == null ? 1 : pageIndex;
+        if (resolvedIndex < 1) {
+            throw new BadRequestException(ErrorCodes.BadRequest, new Object[] {"pageIndex must be >= 1"},
+                    "页码须从 1 起");
+        }
+        long rowOffset = (long) (resolvedIndex - 1) * (long) pageSize;
+        return new PageWindow(pageSize, resolvedIndex, rowOffset, pageSize);
+    }
+
+    private static final class PageWindow {
+        private final Integer pageSize;
+        private final Integer pageIndex;
+        private final long rowOffset;
+        private final Integer queryLimit;
+
+        private PageWindow(Integer pageSize, Integer pageIndex, long rowOffset, Integer queryLimit) {
+            this.pageSize = pageSize;
+            this.pageIndex = pageIndex;
+            this.rowOffset = rowOffset;
+            this.queryLimit = queryLimit;
+        }
     }
 
     private String formatMongoCollectionRef(String collectionName) {
