@@ -102,6 +102,22 @@ public class SqlExecuteResult {
     private DBResultSetMetaData resultSetMetaData;
     private List<List<Object>> rows = new LinkedList<>();
     private Integer total;
+    /**
+     * Echo of effective page-fetch offset (0-based). Not full-table COUNT.
+     */
+    private Integer queryOffset;
+    /**
+     * Echo of effective pageSize (queryLimit).
+     */
+    private Integer queryLimit;
+    /**
+     * True when more rows may exist beyond this page (pageable and rows.size == pageSize).
+     */
+    private Boolean hasNext;
+    /**
+     * Whether this result set supports safe window pagination.
+     */
+    private Boolean pageable;
     private String traceId;
     private String track;
     private int errorCode = -1;
