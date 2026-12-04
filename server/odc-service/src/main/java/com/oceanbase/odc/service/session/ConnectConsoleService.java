@@ -58,6 +58,7 @@ import com.oceanbase.odc.core.shared.Verify;
 import com.oceanbase.odc.core.shared.constant.DialectType;
 import com.oceanbase.odc.core.shared.constant.ErrorCodes;
 import com.oceanbase.odc.core.shared.constant.LimitMetric;
+import com.oceanbase.odc.core.shared.constant.OdcConstants;
 import com.oceanbase.odc.core.shared.constant.ResourceType;
 import com.oceanbase.odc.core.shared.exception.AccessDeniedException;
 import com.oceanbase.odc.core.shared.exception.BadRequestException;
@@ -134,6 +135,10 @@ public class ConnectConsoleService {
 
     public static final int DEFAULT_GET_RESULT_TIMEOUT_SECONDS = 1;
     public static final String SHOW_TABLE_COLUMN_INFO = "SHOW_TABLE_COLUMN_INFO";
+    public static final String QUERY_OFFSET = "QUERY_OFFSET";
+    public static final String QUERY_LIMIT = "QUERY_LIMIT";
+    public static final String QUERY_PAGEABLE = "QUERY_PAGEABLE";
+    public static final String QUERY_PAGE_WINDOW = "QUERY_PAGE_WINDOW";
 
     @Autowired
     private ConnectSessionService sessionService;
@@ -187,22 +192,28 @@ public class ConnectConsoleService {
             sqlBuilder = new HanaSqlBuilder();
         } else if (dialectType.isMongoDB()) {
             Integer queryLimit = checkQueryLimit(req.getQueryLimit());
+            int queryOffset = checkQueryOffset(req.getQueryOffset());
             String sql = formatMongoCollectionRef(req.getTableOrViewName()) + ".find({})";
             SqlAsyncExecuteReq asyncExecuteReq = new SqlAsyncExecuteReq();
             asyncExecuteReq.setSql(sql);
             asyncExecuteReq.setAddROWID(false);
             asyncExecuteReq.setQueryLimit(queryLimit);
+            asyncExecuteReq.setQueryOffset(queryOffset);
+            asyncExecuteReq.setSkipQueryWindowRewrite(true);
             asyncExecuteReq.setShowTableColumnInfo(true);
             asyncExecuteReq.setContinueExecutionOnError(true);
             asyncExecuteReq.setFullLinkTraceEnabled(false);
             return executeQueryTableOrViewData(sessionId, connectionSession, asyncExecuteReq);
         } else if (dialectType.isRedis()) {
             Integer queryLimit = checkQueryLimit(req.getQueryLimit());
+            int queryOffset = checkQueryOffset(req.getQueryOffset());
             String sql = formatRedisScanCommand(req.getTableOrViewName(), queryLimit);
             SqlAsyncExecuteReq asyncExecuteReq = new SqlAsyncExecuteReq();
             asyncExecuteReq.setSql(sql);
             asyncExecuteReq.setAddROWID(false);
             asyncExecuteReq.setQueryLimit(queryLimit);
+            asyncExecuteReq.setQueryOffset(queryOffset);
+            asyncExecuteReq.setSkipQueryWindowRewrite(true);
             asyncExecuteReq.setShowTableColumnInfo(true);
             asyncExecuteReq.setContinueExecutionOnError(true);
             asyncExecuteReq.setFullLinkTraceEnabled(false);
@@ -233,55 +244,86 @@ public class ConnectConsoleService {
             throw new IllegalArgumentException("Unsupported dialect type, " + dialectType);
         }
         Integer queryLimit = checkQueryLimit(req.getQueryLimit());
+        int queryOffset = checkQueryOffset(req.getQueryOffset());
+        String querySql = buildQueryDataSql(sqlBuilder, connectionSession, req, queryOffset, queryLimit);
+
+        SqlAsyncExecuteReq asyncExecuteReq = new SqlAsyncExecuteReq();
+        asyncExecuteReq.setSql(querySql);
+        // avoid rewrite while execute (window already embedded; also skip ROWID rewrite)
+        asyncExecuteReq.setAddROWID(false);
+        asyncExecuteReq.setQueryLimit(queryLimit);
+        asyncExecuteReq.setQueryOffset(queryOffset);
+        asyncExecuteReq.setSkipQueryWindowRewrite(true);
+        asyncExecuteReq.setShowTableColumnInfo(true);
+        asyncExecuteReq.setContinueExecutionOnError(true);
+        asyncExecuteReq.setFullLinkTraceEnabled(false);
+        return executeQueryTableOrViewData(sessionId, connectionSession, asyncExecuteReq);
+    }
+
+    /**
+     * Build SELECT for queryData with offset+limit window (S3 §9.4).
+     */
+    private String buildQueryDataSql(SqlBuilder sqlBuilder, ConnectionSession connectionSession,
+            QueryTableOrViewDataReq req, int queryOffset, Integer queryLimit) {
+        DialectType dialect = connectionSession.getDialectType();
+        boolean useSqlServerOffsetFetch = DialectType.SQL_SERVER == dialect && queryOffset > 0;
         sqlBuilder.append("SELECT ");
-        if (DialectType.SQL_SERVER == connectionSession.getDialectType()) {
-            // SQL Server uses TOP clause
+        if (DialectType.SQL_SERVER == dialect && !useSqlServerOffsetFetch) {
             sqlBuilder.append("TOP ").append(queryLimit.toString()).append(" ");
         }
-        if (req.isAddROWID() && connectionSession.getDialectType().isOracle()) {
+        if (req.isAddROWID() && dialect.isOracle()) {
             sqlBuilder.append(" t.ROWID, ");
         }
         sqlBuilder.append(" t.* ").append(" FROM ");
-        if (connectionSession.getDialectType().isKingBase()) {
-            // KingBase oracle-mode ALL_TABLES owners are not physical PG schemas; schema-qualified
-            // "OWNER"."TABLE" resolves to missing relation. Use bare table + ROWNUM (search_path).
+        if (dialect.isKingBase()) {
             sqlBuilder.identifier(req.getTableOrViewName()).append(" t");
         } else {
             sqlBuilder.schemaPrefixIfNotBlank(req.getSchemaName()).identifier(req.getTableOrViewName()).append(" t");
         }
 
-        if (DialectType.OB_ORACLE == connectionSession.getDialectType()) {
+        if (DialectType.OB_ORACLE == dialect) {
             String version = ConnectionSessionUtil.getVersion(connectionSession);
             if (VersionUtils.isGreaterThanOrEqualsTo(version, "2.2.50")) {
-                sqlBuilder.append(" FETCH FIRST ").append(queryLimit.toString()).append(" ROWS ONLY");
-            } else {
-                sqlBuilder.append(" WHERE ROWNUM <= ").append(queryLimit.toString());
+                sqlBuilder.append(" OFFSET ").append(Integer.toString(queryOffset)).append(" ROWS FETCH NEXT ")
+                        .append(queryLimit.toString()).append(" ROWS ONLY");
+                return sqlBuilder.toString();
             }
-        } else if (DialectType.ORACLE == connectionSession.getDialectType()
-                || DialectType.DM == connectionSession.getDialectType()
-                || DialectType.KINGBASE == connectionSession.getDialectType()) {
-            sqlBuilder.append(" WHERE ROWNUM <= ").append(queryLimit.toString());
-        } else if (connectionSession.getDialectType().isDb2()) {
-            // fix-I bug F: DB2 uses ANSI {@code FETCH FIRST n ROWS ONLY}, not MySQL-style LIMIT.
-            // Although DB2 11.x has a sql_compat MYSQL mode that accepts LIMIT, the default DB2
-            // grammar rejects it with SQLCODE=-104 SQLSTATE=42601. The FETCH FIRST form is portable
-            // across DB2 versions and matches what we test against (11.5).
-            sqlBuilder.append(" FETCH FIRST ").append(queryLimit.toString()).append(" ROWS ONLY");
-        } else if (DialectType.SQL_SERVER != connectionSession.getDialectType()) {
-            // SQL Server already uses TOP clause, skip LIMIT
-            sqlBuilder.append(" LIMIT ").append(queryLimit.toString());
+            if (queryOffset == 0) {
+                sqlBuilder.append(" WHERE ROWNUM <= ").append(queryLimit.toString());
+                return sqlBuilder.toString();
+            }
+            return wrapWithRownumWindowSql(sqlBuilder.toString(), queryOffset, queryLimit);
         }
+        if (DialectType.ORACLE == dialect || DialectType.DM == dialect || DialectType.KINGBASE == dialect) {
+            if (queryOffset == 0) {
+                sqlBuilder.append(" WHERE ROWNUM <= ").append(queryLimit.toString());
+                return sqlBuilder.toString();
+            }
+            return wrapWithRownumWindowSql(sqlBuilder.toString(), queryOffset, queryLimit);
+        }
+        if (dialect.isDb2()) {
+            sqlBuilder.append(" OFFSET ").append(Integer.toString(queryOffset)).append(" ROWS FETCH FIRST ")
+                    .append(queryLimit.toString()).append(" ROWS ONLY");
+            return sqlBuilder.toString();
+        }
+        if (useSqlServerOffsetFetch) {
+            sqlBuilder.append(" ORDER BY (SELECT NULL) OFFSET ").append(Integer.toString(queryOffset))
+                    .append(" ROWS FETCH NEXT ").append(queryLimit.toString()).append(" ROWS ONLY");
+            return sqlBuilder.toString();
+        }
+        if (DialectType.SQL_SERVER != dialect) {
+            sqlBuilder.append(" LIMIT ").append(Integer.toString(queryOffset)).append(", ")
+                    .append(queryLimit.toString());
+        }
+        return sqlBuilder.toString();
+    }
 
-        SqlAsyncExecuteReq asyncExecuteReq = new SqlAsyncExecuteReq();
-        asyncExecuteReq.setSql(sqlBuilder.toString());
-        // avoid rewrite while execute
-        asyncExecuteReq.setAddROWID(false);
-        asyncExecuteReq.setQueryLimit(queryLimit);
-        asyncExecuteReq.setShowTableColumnInfo(true);
-        asyncExecuteReq.setContinueExecutionOnError(true);
-        asyncExecuteReq.setFullLinkTraceEnabled(false);
-        // SqlAsyncExecuteResp resp = execute(sessionId, asyncExecuteReq, false);
-        return executeQueryTableOrViewData(sessionId, connectionSession, asyncExecuteReq);
+    private String wrapWithRownumWindowSql(String baseSql, int queryOffset, Integer queryLimit) {
+        long upper = (long) queryOffset + queryLimit;
+        return "SELECT * FROM (SELECT " + OdcConstants.ODC_INTERNAL_RESULT_SET
+                + ".*, ROWNUM AS __ODC_INTERNAL_RN__ FROM (" + baseSql + ") "
+                + OdcConstants.ODC_INTERNAL_RESULT_SET + " WHERE ROWNUM <= " + upper
+                + ") WHERE __ODC_INTERNAL_RN__ > " + queryOffset;
     }
 
     private SqlExecuteResult executeQueryTableOrViewData(@NotNull String sessionId,
@@ -399,6 +441,11 @@ public class ConnectConsoleService {
             }
         }
         Integer queryLimit = checkQueryLimit(request.getQueryLimit());
+        int queryOffset = checkQueryOffset(request.getQueryOffset());
+        context.put(QUERY_OFFSET, queryOffset);
+        context.put(QUERY_LIMIT, queryLimit);
+        applyQueryWindowOrMarkPageable(sqlTuples, connectionSession, request, queryOffset, queryLimit, context);
+
         boolean continueExecutionOnError =
                 Objects.nonNull(request.getContinueExecutionOnError()) ? request.getContinueExecutionOnError()
                         : userConfigFacade.isContinueExecutionOnError();
@@ -747,7 +794,91 @@ public class ConnectConsoleService {
         } catch (Exception e) {
             result.setWithQueryProfile(false);
         }
+        fillPageFetchFields(result, cxt);
         return result;
+    }
+
+    private void fillPageFetchFields(SqlExecuteResult result, Map<String, Object> cxt) {
+        Integer queryOffset = (Integer) cxt.get(QUERY_OFFSET);
+        Integer queryLimit = (Integer) cxt.get(QUERY_LIMIT);
+        if (queryOffset != null) {
+            result.setQueryOffset(queryOffset);
+        }
+        if (queryLimit != null) {
+            result.setQueryLimit(queryLimit);
+        }
+        boolean pageable = Boolean.TRUE.equals(cxt.get(QUERY_PAGEABLE));
+        result.setPageable(pageable);
+        int rowCount = result.getRows() == null ? 0 : result.getRows().size();
+        SqlRewriteUtil.PageWindow window = (SqlRewriteUtil.PageWindow) cxt.get(QUERY_PAGE_WINDOW);
+        long offset = queryOffset == null ? 0L : queryOffset.longValue();
+        boolean hasNext = SqlRewriteUtil.computeHasNext(pageable, rowCount, offset,
+                queryLimit == null ? null : queryLimit.longValue(), window);
+        result.setHasNext(hasNext);
+    }
+
+    /**
+     * Apply SQL window rewrite for pageable DQL, or mark pageable when queryData already embedded
+     * window. Honors user LIMIT/FETCH upper bound and non-pageable statement types (S4 §9.3/§9.4).
+     */
+    private void applyQueryWindowOrMarkPageable(List<SqlTuple> sqlTuples, ConnectionSession session,
+            SqlAsyncExecuteReq request, int queryOffset, Integer queryLimit, Map<String, Object> context) {
+        if (Boolean.TRUE.equals(request.getSkipQueryWindowRewrite())) {
+            // queryData embedded window (or non-SQL sources). Mongo/Redis are not SQL-pageable.
+            DialectType dialectType = session.getDialectType();
+            boolean pageable = !dialectType.isMongoDB() && !dialectType.isRedis();
+            context.put(QUERY_PAGEABLE, pageable);
+            return;
+        }
+        if (session.getDialectType().isMongoDB() || session.getDialectType().isRedis()) {
+            context.put(QUERY_PAGEABLE, false);
+            return;
+        }
+        boolean anyPageable = false;
+        SqlRewriteUtil.PageWindow appliedWindow = null;
+        for (int i = 0; i < sqlTuples.size(); i++) {
+            SqlTuple tuple = sqlTuples.get(i);
+            try {
+                AbstractSyntaxTree ast = tuple.getAst();
+                if (ast == null) {
+                    continue;
+                }
+                BasicResult parseResult = ast.getParseResult();
+                if (parseResult == null || !SqlRewriteUtil.isPageableSqlType(parseResult.getSqlType())) {
+                    // EXPLAIN/SHOW/HELP/DESC/CALL/non-SELECT: not pageable; ignore queryOffset.
+                    continue;
+                }
+                Long userRowLimit = SqlRewriteUtil.extractUserRowLimit(ast.getStatement());
+                SqlRewriteUtil.PageWindow window = SqlRewriteUtil.clipPageWindow(queryOffset,
+                        queryLimit.longValue(), userRowLimit);
+                String rewritten = SqlRewriteUtil.addQueryWindow(tuple.getExecutedSql(), session, window.getOffset(),
+                        window.getPageSize());
+                if (StringUtils.equals(rewritten, tuple.getExecutedSql())) {
+                    if (window.isEmpty()) {
+                        // offset >= U but dialect refused empty window — never pull rows into JVM.
+                        rewritten = SqlRewriteUtil.forceEmptyResultSql();
+                    } else {
+                        // Cannot safely rewrite: keep single-shot fetch; do not fake another page.
+                        log.warn("Query window rewrite skipped (non-rewritable SELECT), sqlId={}, offset={}",
+                                tuple.getSqlId(), queryOffset);
+                        continue;
+                    }
+                }
+                SqlTuple windowed = SqlTuple.newTuple(tuple.getOriginalSql(), rewritten, tuple.getSqlWatch(),
+                        tuple.getOffset());
+                windowed.initAst(new EmptyAstFactory(ast));
+                sqlTuples.set(i, windowed);
+                anyPageable = true;
+                appliedWindow = window;
+            } catch (Exception e) {
+                // Parse/rewrite failure → non-pageable single fetch; ignore invalid offset (S4 §9.4).
+                log.warn("Failed to apply query window, sqlId={}, err={}", tuple.getSqlId(), e.getMessage());
+            }
+        }
+        context.put(QUERY_PAGEABLE, anyPageable);
+        if (appliedWindow != null) {
+            context.put(QUERY_PAGE_WINDOW, appliedWindow);
+        }
     }
 
     private Integer checkQueryLimit(Integer queryLimit) {
@@ -755,6 +886,13 @@ public class ConnectConsoleService {
             queryLimit = organizationConfigUtils.getDefaultQueryLimit();
         }
         return queryLimit;
+    }
+
+    private int checkQueryOffset(Integer queryOffset) {
+        if (Objects.isNull(queryOffset)) {
+            return 0;
+        }
+        return PreConditions.notNegative(queryOffset, "queryOffset");
     }
 
     private String formatMongoCollectionRef(String collectionName) {

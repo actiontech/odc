@@ -15,7 +15,10 @@
  */
 package com.oceanbase.odc.service.session.model;
 
+import javax.validation.constraints.Min;
 import javax.validation.constraints.NotNull;
+
+import com.fasterxml.jackson.annotation.JsonIgnore;
 
 import lombok.Data;
 
@@ -31,6 +34,11 @@ public class SqlAsyncExecuteReq {
     @NotNull
     private String sql;
     private Integer queryLimit;
+    /**
+     * 0-based window offset for page fetch; default 0. Negative values rejected as 4xx.
+     */
+    @Min(0)
+    private Integer queryOffset;
     private Boolean autoCommit;
     private Boolean split;
     /**
@@ -40,6 +48,11 @@ public class SqlAsyncExecuteReq {
     private Boolean showTableColumnInfo;
     private Boolean fullLinkTraceEnabled;
     private Boolean continueExecutionOnError;
+    /**
+     * Internal: queryData already embedded offset+limit into SQL; skip streamExecute rewrite.
+     */
+    @JsonIgnore
+    private Boolean skipQueryWindowRewrite;
 
     public boolean ifSplitSqls() {
         if (this.split == null) {
