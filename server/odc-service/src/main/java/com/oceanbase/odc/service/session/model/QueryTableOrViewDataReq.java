@@ -16,6 +16,7 @@
 
 package com.oceanbase.odc.service.session.model;
 
+import javax.validation.constraints.Min;
 import javax.validation.constraints.NotBlank;
 
 import lombok.Data;
@@ -26,5 +27,10 @@ public class QueryTableOrViewDataReq {
     @NotBlank
     private String tableOrViewName;
     private Integer queryLimit;
+    /**
+     * 0-based window offset for page fetch; default 0. Negative values rejected as 4xx.
+     */
+    @Min(0)
+    private Integer queryOffset;
     private boolean addROWID;
 }
