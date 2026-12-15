@@ -43,48 +43,58 @@ public class MongoParsedCommand {
     private final List<Document> documents;
     private final List<Bson> pipeline;
     private final List<String> rawArgs;
+    private final Document sort;
+    private final Long skip;
+    private final Long limit;
 
     private MongoParsedCommand(Type type, String collection, Document document, List<Document> documents,
-            List<Bson> pipeline, List<String> rawArgs) {
+            List<Bson> pipeline, List<String> rawArgs, Document sort, Long skip, Long limit) {
         this.type = type;
         this.collection = collection;
         this.document = document;
         this.documents = documents;
         this.pipeline = pipeline;
         this.rawArgs = rawArgs;
+        this.sort = sort;
+        this.skip = skip;
+        this.limit = limit;
     }
 
     public static MongoParsedCommand find(String collection, Document filter) {
-        return new MongoParsedCommand(Type.FIND, collection, filter, null, null, null);
+        return find(collection, filter, null, null, null);
+    }
+
+    public static MongoParsedCommand find(String collection, Document filter, Document sort, Long skip, Long limit) {
+        return new MongoParsedCommand(Type.FIND, collection, filter, null, null, null, sort, skip, limit);
     }
 
     public static MongoParsedCommand aggregate(String collection, List<Bson> pipeline) {
-        return new MongoParsedCommand(Type.AGGREGATE, collection, null, null, pipeline, null);
+        return new MongoParsedCommand(Type.AGGREGATE, collection, null, null, pipeline, null, null, null, null);
     }
 
     public static MongoParsedCommand insertOne(String collection, Document document) {
-        return new MongoParsedCommand(Type.INSERT_ONE, collection, document, null, null, null);
+        return new MongoParsedCommand(Type.INSERT_ONE, collection, document, null, null, null, null, null, null);
     }
 
     public static MongoParsedCommand insertMany(String collection, List<Document> documents) {
-        return new MongoParsedCommand(Type.INSERT_MANY, collection, null, documents, null, null);
+        return new MongoParsedCommand(Type.INSERT_MANY, collection, null, documents, null, null, null, null, null);
     }
 
     public static MongoParsedCommand update(String collection, String method, List<String> args) {
         return new MongoParsedCommand("updateMany".equals(method) ? Type.UPDATE_MANY : Type.UPDATE_ONE,
-                collection, null, null, null, args);
+                collection, null, null, null, args, null, null, null);
     }
 
     public static MongoParsedCommand replaceOne(String collection, List<String> args) {
-        return new MongoParsedCommand(Type.REPLACE_ONE, collection, null, null, null, args);
+        return new MongoParsedCommand(Type.REPLACE_ONE, collection, null, null, null, args, null, null, null);
     }
 
     public static MongoParsedCommand delete(String collection, String method, Document filter) {
         return new MongoParsedCommand("deleteMany".equals(method) ? Type.DELETE_MANY : Type.DELETE_ONE,
-                collection, filter, null, null, null);
+                collection, filter, null, null, null, null, null, null);
     }
 
     public static MongoParsedCommand runCommand(Document document) {
-        return new MongoParsedCommand(Type.RUN_COMMAND, null, document, null, null, null);
+        return new MongoParsedCommand(Type.RUN_COMMAND, null, document, null, null, null, null, null, null);
     }
 }

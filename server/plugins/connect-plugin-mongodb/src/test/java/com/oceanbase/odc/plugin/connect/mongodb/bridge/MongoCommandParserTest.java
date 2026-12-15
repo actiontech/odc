@@ -44,6 +44,26 @@ public class MongoCommandParserTest {
     }
 
     @Test
+    public void parseFind_withSortSkipLimit_parsesWindow() {
+        MongoParsedCommand command = new MongoCommandParser().parse(
+                "db.odc_page_fetch_demo.find({}).sort({id:1}).skip(1000).limit(1000)");
+        Assert.assertEquals(MongoParsedCommand.Type.FIND, command.getType());
+        Assert.assertEquals("odc_page_fetch_demo", command.getCollection());
+        Assert.assertEquals(Integer.valueOf(1), command.getSort().getInteger("id"));
+        Assert.assertEquals(Long.valueOf(1000L), command.getSkip());
+        Assert.assertEquals(Long.valueOf(1000L), command.getLimit());
+    }
+
+    @Test
+    public void parseFind_getCollectionWithWindow_parses() {
+        MongoParsedCommand command = new MongoCommandParser().parse(
+                "db.getCollection(\"odc_page_fetch_demo\").find({}).sort({id:1}).skip(0).limit(100)");
+        Assert.assertEquals("odc_page_fetch_demo", command.getCollection());
+        Assert.assertEquals(Long.valueOf(0L), command.getSkip());
+        Assert.assertEquals(Long.valueOf(100L), command.getLimit());
+    }
+
+    @Test
     public void parseRunCommand_returnsPingDocument() {
         MongoParsedCommand command = new MongoCommandParser().parse("db.runCommand({ ping: 1 })");
         Assert.assertEquals(MongoParsedCommand.Type.RUN_COMMAND, command.getType());
