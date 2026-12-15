@@ -179,7 +179,8 @@ public class ConnectConsoleService {
         } else if (dialectType.isTidb()) {
             sqlBuilder = new MySQLSqlBuilder();
         } else if (dialectType.isClickHouse()) {
-            // ClickHouse HTTP/JDBC accepts MySQL-style backticks + LIMIT (S2 §8.11 AC-009).
+            // ClickHouse HTTP/JDBC accepts MySQL-style backticks; page window is LIMIT n OFFSET m
+            // (S6 §9.4.4 AC-015), not MySQL LIMIT offset,count.
             sqlBuilder = new MySQLSqlBuilder();
         } else if (dialectType.isGBase8a()) {
             // MySQL wire protocol + backtick identifiers; table data uses LIMIT (not ROWNUM).
@@ -193,7 +194,10 @@ public class ConnectConsoleService {
         } else if (dialectType.isMongoDB()) {
             Integer queryLimit = checkQueryLimit(req.getQueryLimit());
             int queryOffset = checkQueryOffset(req.getQueryOffset());
-            String sql = formatMongoCollectionRef(req.getTableOrViewName()) + ".find({})";
+            // S6 §9.4.2: embed find window (sort+skip+limit); skip secondary SQL-style rewrite.
+            String sql = SqlRewriteUtil.addMongoFindWindow(
+                    formatMongoCollectionRef(req.getTableOrViewName()) + ".find({})",
+                    queryOffset, queryLimit == null ? 0L : queryLimit.longValue());
             SqlAsyncExecuteReq asyncExecuteReq = new SqlAsyncExecuteReq();
             asyncExecuteReq.setSql(sql);
             asyncExecuteReq.setAddROWID(false);
@@ -207,7 +211,10 @@ public class ConnectConsoleService {
         } else if (dialectType.isRedis()) {
             Integer queryLimit = checkQueryLimit(req.getQueryLimit());
             int queryOffset = checkQueryOffset(req.getQueryOffset());
-            String sql = formatRedisScanCommand(req.getTableOrViewName(), queryLimit);
+            // S6 §9.4.3: embed SCAN page window (OFFSET/LIMIT); skip secondary rewrite.
+            String sql = SqlRewriteUtil.addRedisScanWindow(
+                    formatRedisScanCommand(req.getTableOrViewName(), queryLimit),
+                    queryOffset, queryLimit == null ? 0L : queryLimit.longValue());
             SqlAsyncExecuteReq asyncExecuteReq = new SqlAsyncExecuteReq();
             asyncExecuteReq.setSql(sql);
             asyncExecuteReq.setAddROWID(false);
@@ -311,6 +318,25 @@ public class ConnectConsoleService {
                     .append(" ROWS FETCH NEXT ").append(queryLimit.toString()).append(" ROWS ONLY");
             return sqlBuilder.toString();
         }
+        // PostgreSQL / GaussDB: legal window only (S6 §9.4.1). Never MySQL-style LIMIT offset,count.
+        if (dialect.isPostgreSql() || dialect.isPgFamily()) {
+            sqlBuilder.append(" OFFSET ").append(Integer.toString(queryOffset)).append(" ROWS FETCH NEXT ")
+                    .append(queryLimit.toString()).append(" ROWS ONLY");
+            return sqlBuilder.toString();
+        }
+        // HANA: OFFSET/FETCH (S6 §9.4.5). Never MySQL-style LIMIT offset,count.
+        if (dialect.isHana()) {
+            sqlBuilder.append(" OFFSET ").append(Integer.toString(queryOffset)).append(" ROWS FETCH NEXT ")
+                    .append(queryLimit.toString()).append(" ROWS ONLY");
+            return sqlBuilder.toString();
+        }
+        // ClickHouse: legal LIMIT {pageSize} OFFSET {offset} (S6 §9.4.4). Never LIMIT offset,count.
+        if (dialect.isClickHouse()) {
+            sqlBuilder.append(" LIMIT ").append(queryLimit.toString()).append(" OFFSET ")
+                    .append(Integer.toString(queryOffset));
+            return sqlBuilder.toString();
+        }
+        // MySQL-family / Doris / TiDB / Hive / GBase: LIMIT offset,count (S3 §9.4 / S6 §9.4.5).
         if (DialectType.SQL_SERVER != dialect) {
             sqlBuilder.append(" LIMIT ").append(Integer.toString(queryOffset)).append(", ")
                     .append(queryLimit.toString());
@@ -824,31 +850,37 @@ public class ConnectConsoleService {
     private void applyQueryWindowOrMarkPageable(List<SqlTuple> sqlTuples, ConnectionSession session,
             SqlAsyncExecuteReq request, int queryOffset, Integer queryLimit, Map<String, Object> context) {
         if (Boolean.TRUE.equals(request.getSkipQueryWindowRewrite())) {
-            // queryData embedded window (or non-SQL sources). Mongo/Redis are not SQL-pageable.
-            DialectType dialectType = session.getDialectType();
-            boolean pageable = !dialectType.isMongoDB() && !dialectType.isRedis();
-            context.put(QUERY_PAGEABLE, pageable);
+            // queryData already embedded dialect/Mongo/Redis window → pageable.
+            context.put(QUERY_PAGEABLE, true);
             return;
         }
-        if (session.getDialectType().isMongoDB() || session.getDialectType().isRedis()) {
-            context.put(QUERY_PAGEABLE, false);
+        if (session.getDialectType().isRedis()) {
+            applyRedisScanWindow(sqlTuples, queryOffset, queryLimit, context);
+            return;
+        }
+        if (session.getDialectType().isMongoDB()) {
+            applyMongoFindWindow(sqlTuples, queryOffset, queryLimit, context);
             return;
         }
         boolean anyPageable = false;
         SqlRewriteUtil.PageWindow appliedWindow = null;
+        DialectType dialectType = session.getDialectType();
         for (int i = 0; i < sqlTuples.size(); i++) {
             SqlTuple tuple = sqlTuples.get(i);
             try {
                 AbstractSyntaxTree ast = tuple.getAst();
-                if (ast == null) {
+                Long userRowLimit = null;
+                if (ast != null) {
+                    BasicResult parseResult = ast.getParseResult();
+                    if (parseResult == null || !SqlRewriteUtil.isPageableSqlType(parseResult.getSqlType())) {
+                        // EXPLAIN/SHOW/HELP/DESC/CALL/non-SELECT: not pageable; ignore queryOffset.
+                        continue;
+                    }
+                    userRowLimit = SqlRewriteUtil.extractUserRowLimit(ast.getStatement());
+                } else if (!SqlRewriteUtil.isLikelyPageableSelectWithoutAst(dialectType, tuple.getExecutedSql())) {
+                    // No AST (or factory unavailable): PG-family / ClickHouse heuristic SELECT may window.
                     continue;
                 }
-                BasicResult parseResult = ast.getParseResult();
-                if (parseResult == null || !SqlRewriteUtil.isPageableSqlType(parseResult.getSqlType())) {
-                    // EXPLAIN/SHOW/HELP/DESC/CALL/non-SELECT: not pageable; ignore queryOffset.
-                    continue;
-                }
-                Long userRowLimit = SqlRewriteUtil.extractUserRowLimit(ast.getStatement());
                 SqlRewriteUtil.PageWindow window = SqlRewriteUtil.clipPageWindow(queryOffset,
                         queryLimit.longValue(), userRowLimit);
                 String rewritten = SqlRewriteUtil.addQueryWindow(tuple.getExecutedSql(), session, window.getOffset(),
@@ -866,13 +898,85 @@ public class ConnectConsoleService {
                 }
                 SqlTuple windowed = SqlTuple.newTuple(tuple.getOriginalSql(), rewritten, tuple.getSqlWatch(),
                         tuple.getOffset());
-                windowed.initAst(new EmptyAstFactory(ast));
+                if (ast != null) {
+                    windowed.initAst(new EmptyAstFactory(ast));
+                }
                 sqlTuples.set(i, windowed);
                 anyPageable = true;
                 appliedWindow = window;
             } catch (Exception e) {
                 // Parse/rewrite failure → non-pageable single fetch; ignore invalid offset (S4 §9.4).
                 log.warn("Failed to apply query window, sqlId={}, err={}", tuple.getSqlId(), e.getMessage());
+            }
+        }
+        context.put(QUERY_PAGEABLE, anyPageable);
+        if (appliedWindow != null) {
+            context.put(QUERY_PAGE_WINDOW, appliedWindow);
+        }
+    }
+
+    /**
+     * S6 §9.4.2: mark pageable find and rewrite to {@code sort/skip/limit} window at the driver.
+     */
+    private void applyMongoFindWindow(List<SqlTuple> sqlTuples, int queryOffset, Integer queryLimit,
+            Map<String, Object> context) {
+        boolean anyPageable = false;
+        SqlRewriteUtil.PageWindow appliedWindow = null;
+        for (int i = 0; i < sqlTuples.size(); i++) {
+            SqlTuple tuple = sqlTuples.get(i);
+            try {
+                String executed = tuple.getExecutedSql();
+                if (!SqlRewriteUtil.isMongoPageableFind(executed)) {
+                    continue;
+                }
+                Long userRowLimit = SqlRewriteUtil.extractMongoFindLimit(executed);
+                SqlRewriteUtil.PageWindow window = SqlRewriteUtil.clipPageWindow(queryOffset,
+                        queryLimit.longValue(), userRowLimit);
+                String rewritten = SqlRewriteUtil.addMongoFindWindow(executed, window.getOffset(),
+                        window.getPageSize());
+                if (!StringUtils.equals(rewritten, executed)) {
+                    sqlTuples.set(i, SqlTuple.newTuple(tuple.getOriginalSql(), rewritten, tuple.getSqlWatch(),
+                            tuple.getOffset()));
+                }
+                anyPageable = true;
+                appliedWindow = window;
+            } catch (Exception e) {
+                log.warn("Failed to apply Mongo find window, sqlId={}, err={}", tuple.getSqlId(), e.getMessage());
+            }
+        }
+        context.put(QUERY_PAGEABLE, anyPageable);
+        if (appliedWindow != null) {
+            context.put(QUERY_PAGE_WINDOW, appliedWindow);
+        }
+    }
+
+    /**
+     * S6 §9.4.3: mark pageable SCAN and rewrite to cursor-walk {@code OFFSET}/{@code LIMIT} window.
+     */
+    private void applyRedisScanWindow(List<SqlTuple> sqlTuples, int queryOffset, Integer queryLimit,
+            Map<String, Object> context) {
+        boolean anyPageable = false;
+        SqlRewriteUtil.PageWindow appliedWindow = null;
+        for (int i = 0; i < sqlTuples.size(); i++) {
+            SqlTuple tuple = sqlTuples.get(i);
+            try {
+                String executed = tuple.getExecutedSql();
+                if (!SqlRewriteUtil.isRedisPageableScan(executed)) {
+                    continue;
+                }
+                // SCAN COUNT is a round hint, not a user row-cap U — do not clip against it.
+                SqlRewriteUtil.PageWindow window = SqlRewriteUtil.clipPageWindow(queryOffset,
+                        queryLimit.longValue(), null);
+                String rewritten = SqlRewriteUtil.addRedisScanWindow(executed, window.getOffset(),
+                        window.getPageSize());
+                if (!StringUtils.equals(rewritten, executed)) {
+                    sqlTuples.set(i, SqlTuple.newTuple(tuple.getOriginalSql(), rewritten, tuple.getSqlWatch(),
+                            tuple.getOffset()));
+                }
+                anyPageable = true;
+                appliedWindow = window;
+            } catch (Exception e) {
+                log.warn("Failed to apply Redis SCAN window, sqlId={}, err={}", tuple.getSqlId(), e.getMessage());
             }
         }
         context.put(QUERY_PAGEABLE, anyPageable);

@@ -223,6 +223,125 @@ public class SqlRewriteUtilTest {
         Assert.assertFalse(SqlRewriteUtil.isPageableSqlType(explainAst.getParseResult().getSqlType()));
     }
 
+    @Test
+    public void isLikelyPageableSelectWithoutAst_pgSelect_true() {
+        Assert.assertTrue(SqlRewriteUtil.isLikelyPageableSelectWithoutAst(DialectType.POSTGRESQL,
+                "SELECT id FROM odc_page_fetch_demo.t_ordered_rows ORDER BY id"));
+        Assert.assertFalse(SqlRewriteUtil.isLikelyPageableSelectWithoutAst(DialectType.POSTGRESQL,
+                "EXPLAIN SELECT id FROM t"));
+        // S6 §9.4.5: heuristic covers all safe-SQL-window dialects (incl. MySQL-family) as AST fallback.
+        Assert.assertTrue(SqlRewriteUtil.isLikelyPageableSelectWithoutAst(DialectType.MYSQL,
+                "SELECT id FROM t"));
+        Assert.assertFalse(SqlRewriteUtil.isLikelyPageableSelectWithoutAst(DialectType.FILE_SYSTEM,
+                "SELECT id FROM t"));
+    }
+
+    @Test
+    public void postgresAstFactory_plainSelect_isPageableSelect() {
+        AbstractSyntaxTree ast = AbstractSyntaxTreeFactories.getAstFactory(DialectType.POSTGRESQL, 0)
+                .buildAst("SELECT id FROM odc_page_fetch_demo.t_ordered_rows ORDER BY id");
+        Assert.assertTrue(SqlRewriteUtil.isPageableSqlType(ast.getParseResult().getSqlType()));
+    }
+
+    @Test
+    public void mongoFindWindow_addsSortSkipLimit() {
+        Assert.assertTrue(SqlRewriteUtil.isMongoPageableFind("db.odc_page_fetch_demo.find({})"));
+        Assert.assertFalse(SqlRewriteUtil.isMongoPageableFind("db.odc_page_fetch_demo.aggregate([])"));
+        String rewritten = SqlRewriteUtil.addMongoFindWindow("db.odc_page_fetch_demo.find({})", 1000, 1000);
+        Assert.assertEquals("db.odc_page_fetch_demo.find({}).sort({id:1}).skip(1000).limit(1000)", rewritten);
+        Assert.assertEquals(Long.valueOf(50L),
+                SqlRewriteUtil.extractMongoFindLimit("db.coll.find({}).sort({id:1}).limit(50)"));
+        String replaced = SqlRewriteUtil.addMongoFindWindow(
+                "db.coll.find({}).sort({id:1}).skip(5).limit(50)", 2000, 100);
+        Assert.assertEquals("db.coll.find({}).sort({id:1}).skip(2000).limit(100)", replaced);
+    }
+
+    @Test
+    public void redisScanWindow_addsOffsetLimit() {
+        Assert.assertTrue(SqlRewriteUtil.isRedisPageableScan(
+                "SCAN 0 MATCH odc_page_fetch_demo:k:* COUNT 1000"));
+        Assert.assertFalse(SqlRewriteUtil.isRedisPageableScan("GET odc_page_fetch_demo:k:00001"));
+        String rewritten = SqlRewriteUtil.addRedisScanWindow(
+                "SCAN 0 MATCH odc_page_fetch_demo:k:* COUNT 1000", 1000, 1000);
+        Assert.assertEquals(
+                "SCAN 0 MATCH odc_page_fetch_demo:k:* COUNT 1000 OFFSET 1000 LIMIT 1000", rewritten);
+        Assert.assertEquals(Long.valueOf(1000L),
+                SqlRewriteUtil.extractRedisScanCount("SCAN 0 MATCH x:* COUNT 1000"));
+        String page3 = SqlRewriteUtil.addRedisScanWindow(
+                "SCAN 0 MATCH odc_page_fetch_demo:k:* COUNT 1000", 2000, 1000);
+        Assert.assertEquals(
+                "SCAN 0 MATCH odc_page_fetch_demo:k:* COUNT 1000 OFFSET 2000 LIMIT 1000", page3);
+    }
+
+    @Test
+    public void clickHouseLimitOffset_wrapUsesLimitPageSizeOffset() {
+        Assert.assertTrue(SqlRewriteUtil.isLikelyPageableSelectWithoutAst(DialectType.CLICKHOUSE,
+                "SELECT id FROM odc_page_fetch_demo.t_ordered_rows ORDER BY id"));
+        Assert.assertFalse(SqlRewriteUtil.isLikelyPageableSelectWithoutAst(DialectType.CLICKHOUSE,
+                "SHOW TABLES"));
+        String rewritten = SqlRewriteUtil.wrapWithClickHouseLimitOffset(
+                "SELECT id FROM odc_page_fetch_demo.t_ordered_rows ORDER BY id", 1000, 1000);
+        Assert.assertEquals(
+                "select * from (SELECT id FROM odc_page_fetch_demo.t_ordered_rows ORDER BY id)"
+                        + " as __ODC_INTERNAL_RESULT_SET__ limit 1000 offset 1000",
+                rewritten);
+        Assert.assertFalse("must not use MySQL LIMIT offset,count",
+                rewritten.matches("(?i).*limit\\s+1000\\s*,\\s*1000.*"));
+        AbstractSyntaxTree ast = AbstractSyntaxTreeFactories.getAstFactory(DialectType.CLICKHOUSE, 0)
+                .buildAst("SELECT id FROM odc_page_fetch_demo.t_ordered_rows ORDER BY id");
+        Assert.assertTrue(SqlRewriteUtil.isPageableSqlType(ast.getParseResult().getSqlType()));
+    }
+
+    @Test
+    public void remainingDialects_safeWindowTemplates_ac016() {
+        Assert.assertTrue(SqlRewriteUtil.supportsSafeSqlPageWindow(DialectType.SQL_SERVER));
+        Assert.assertTrue(SqlRewriteUtil.supportsSafeSqlPageWindow(DialectType.DB2));
+        Assert.assertTrue(SqlRewriteUtil.supportsSafeSqlPageWindow(DialectType.HANA));
+        Assert.assertTrue(SqlRewriteUtil.supportsSafeSqlPageWindow(DialectType.HIVE));
+        Assert.assertTrue(SqlRewriteUtil.supportsSafeSqlPageWindow(DialectType.ORACLE));
+        Assert.assertTrue(SqlRewriteUtil.supportsSafeSqlPageWindow(DialectType.DM));
+        Assert.assertTrue(SqlRewriteUtil.supportsSafeSqlPageWindow(DialectType.KINGBASE));
+        Assert.assertTrue(SqlRewriteUtil.supportsSafeSqlPageWindow(DialectType.TIDB));
+        Assert.assertTrue(SqlRewriteUtil.supportsSafeSqlPageWindow(DialectType.DORIS));
+        Assert.assertTrue(SqlRewriteUtil.supportsSafeSqlPageWindow(DialectType.GBASE_8A));
+        Assert.assertFalse(SqlRewriteUtil.supportsSafeSqlPageWindow(DialectType.FILE_SYSTEM));
+        Assert.assertFalse(SqlRewriteUtil.supportsSafeSqlPageWindow(DialectType.UNKNOWN));
+        Assert.assertFalse(SqlRewriteUtil.supportsSafeSqlPageWindow(DialectType.MONGODB));
+        Assert.assertFalse(SqlRewriteUtil.supportsSafeSqlPageWindow(DialectType.REDIS));
+
+        Assert.assertTrue(SqlRewriteUtil.skipExplainGate(DialectType.SQL_SERVER));
+        Assert.assertTrue(SqlRewriteUtil.skipExplainGate(DialectType.DB2));
+        Assert.assertTrue(SqlRewriteUtil.skipExplainGate(DialectType.HANA));
+        Assert.assertTrue(SqlRewriteUtil.skipExplainGate(DialectType.HIVE));
+        Assert.assertTrue(SqlRewriteUtil.skipExplainGate(DialectType.DM));
+        Assert.assertTrue(SqlRewriteUtil.skipExplainGate(DialectType.KINGBASE));
+        Assert.assertFalse(SqlRewriteUtil.skipExplainGate(DialectType.MYSQL));
+
+        String sql = "SELECT id FROM t_ordered_rows ORDER BY id";
+        String mysqlStyle = SqlRewriteUtil.wrapWithMysqlLimitOffset(sql, 1000, 1000, DialectType.HIVE);
+        Assert.assertTrue(mysqlStyle.contains("limit 1000, 1000"));
+        Assert.assertTrue(mysqlStyle.contains("as __ODC_INTERNAL_RESULT_SET__"));
+
+        String fetchStyle = SqlRewriteUtil.wrapWithFetchOffset(sql, 1000, 1000, DialectType.SQL_SERVER);
+        Assert.assertTrue(fetchStyle.contains("offset 1000 rows fetch next 1000 rows only"));
+        Assert.assertTrue(fetchStyle.contains("as __ODC_INTERNAL_RESULT_SET__"));
+
+        String hanaFetch = SqlRewriteUtil.wrapWithFetchOffset(sql, 0, 1000, DialectType.HANA);
+        Assert.assertTrue(hanaFetch.contains("offset 0 rows fetch next 1000 rows only"));
+        Assert.assertFalse("HANA must not use MySQL LIMIT offset,count",
+                hanaFetch.matches("(?i).*limit\\s+\\d+\\s*,\\s*\\d+.*"));
+
+        String rownum = SqlRewriteUtil.wrapWithRownumWindow(sql, 1000, 1000);
+        Assert.assertTrue(rownum.contains("rownum <= 2000"));
+        Assert.assertTrue(rownum.contains("__ODC_INTERNAL_RN__ > 1000"));
+
+        Assert.assertTrue(SqlRewriteUtil.isLikelyPageableSelectWithoutAst(DialectType.SQL_SERVER, sql));
+        Assert.assertTrue(SqlRewriteUtil.isLikelyPageableSelectWithoutAst(DialectType.ORACLE, sql));
+        Assert.assertFalse(SqlRewriteUtil.isLikelyPageableSelectWithoutAst(DialectType.FILE_SYSTEM, sql));
+        Assert.assertFalse(SqlRewriteUtil.isLikelyPageableSelectWithoutAst(DialectType.SQL_SERVER,
+                "EXPLAIN SELECT id FROM t"));
+    }
+
     private String addInternalRowIdColumn(String sql) {
         return SqlRewriteUtil.addInternalRowIdColumn(sql,
                 AbstractSyntaxTreeFactories.getAstFactory(DialectType.OB_ORACLE, 0).buildAst(sql));
