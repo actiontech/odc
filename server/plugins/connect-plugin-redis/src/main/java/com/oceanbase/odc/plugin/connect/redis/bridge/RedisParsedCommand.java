@@ -22,11 +22,22 @@ public class RedisParsedCommand {
     private final String command;
     private final List<String> args;
     private final boolean write;
+    /**
+     * ODC page-window extension for SCAN (not sent on the wire). Null means no window.
+     */
+    private final Long pageOffset;
+    private final Long pageLimit;
 
     public RedisParsedCommand(String command, List<String> args, boolean write) {
+        this(command, args, write, null, null);
+    }
+
+    public RedisParsedCommand(String command, List<String> args, boolean write, Long pageOffset, Long pageLimit) {
         this.command = command;
         this.args = args == null ? Collections.emptyList() : Collections.unmodifiableList(args);
         this.write = write;
+        this.pageOffset = pageOffset;
+        this.pageLimit = pageLimit;
     }
 
     public String getCommand() {
@@ -39,6 +50,18 @@ public class RedisParsedCommand {
 
     public boolean isWrite() {
         return write;
+    }
+
+    public Long getPageOffset() {
+        return pageOffset;
+    }
+
+    public Long getPageLimit() {
+        return pageLimit;
+    }
+
+    public boolean hasPageWindow() {
+        return pageOffset != null && pageLimit != null && pageOffset >= 0 && pageLimit >= 0;
     }
 
     public List<String> parts() {

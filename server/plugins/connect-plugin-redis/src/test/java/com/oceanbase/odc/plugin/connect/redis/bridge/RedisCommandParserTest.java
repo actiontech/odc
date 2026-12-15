@@ -33,6 +33,20 @@ public class RedisCommandParserTest {
         Assert.assertEquals("SCAN", command.getCommand());
         Assert.assertFalse(command.isWrite());
         Assert.assertEquals(5, command.getArgs().size());
+        Assert.assertFalse(command.hasPageWindow());
+    }
+
+    @Test
+    public void parse_whenScanWithPageWindow_thenStripOffsetLimitFromWireArgs() {
+        RedisParsedCommand command = new RedisCommandParser()
+                .parse("SCAN 0 MATCH odc_page_fetch_demo:k:* COUNT 1000 OFFSET 1000 LIMIT 1000");
+        Assert.assertEquals("SCAN", command.getCommand());
+        Assert.assertTrue(command.hasPageWindow());
+        Assert.assertEquals(Long.valueOf(1000L), command.getPageOffset());
+        Assert.assertEquals(Long.valueOf(1000L), command.getPageLimit());
+        Assert.assertEquals(5, command.getArgs().size());
+        Assert.assertFalse(command.parts().contains("OFFSET"));
+        Assert.assertFalse(command.parts().contains("LIMIT"));
     }
 
     @Test
