@@ -221,8 +221,9 @@ public class ConnectionTesting {
             }
             if (Objects.nonNull(type)
                     && (type.getDialectType() == DialectType.MONGODB || type.getDialectType() == DialectType.REDIS
-                            || type.getDialectType().isGBase8a() || type.getDialectType().isClickHouse())) {
-                // GBase-8a / ClickHouse drivers live on plugin ClassLoader; skip
+                            || type.getDialectType().isGBase8a() || type.getDialectType().isClickHouse()
+                            || type.getDialectType().isHive())) {
+                // GBase-8a / ClickHouse / Hive drivers live on plugin ClassLoader; skip
                 // ConnectTypeUtil (DriverManager) auto-detect which cannot see those drivers.
                 return new ConnectionTestResult(result, type);
             }

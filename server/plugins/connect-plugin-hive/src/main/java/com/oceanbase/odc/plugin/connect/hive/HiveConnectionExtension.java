@@ -16,7 +16,7 @@
 package com.oceanbase.odc.plugin.connect.hive;
 
 import java.sql.Connection;
-import java.sql.DriverManager;
+import java.sql.Driver;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Collections;
@@ -118,21 +118,31 @@ public class HiveConnectionExtension extends OBMySQLConnectionExtension {
     @Override
     public TestResult test(String jdbcUrl, Properties properties,
             int queryTimeout, List<ConnectionInitializer> initializers) {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl, properties)) {
-            try (Statement statement = connection.createStatement()) {
-                if (queryTimeout >= 0) {
-                    statement.setQueryTimeout(queryTimeout);
+        // KyuubiHiveDriver lives on PluginClassLoader only; DriverManager often reports
+        // "No suitable driver" when called from the app ClassLoader (status / ConnectTypeUtil).
+        try {
+            Class<?> driverClass = Class.forName(getDriverClassName(), true, getClass().getClassLoader());
+            Driver driver = (Driver) driverClass.getDeclaredConstructor().newInstance();
+            try (Connection connection = driver.connect(jdbcUrl, properties)) {
+                if (connection == null) {
+                    return TestResult.unknownError(
+                            new SQLException("Hive driver returned null connection for url: " + jdbcUrl));
                 }
-                if (CollectionUtils.isNotEmpty(initializers)) {
-                    try {
-                        for (ConnectionInitializer initializer : initializers) {
-                            initializer.init(connection);
-                        }
-                    } catch (Exception e) {
-                        return TestResult.initScriptFailed(e);
+                try (Statement statement = connection.createStatement()) {
+                    if (queryTimeout >= 0) {
+                        statement.setQueryTimeout(queryTimeout);
                     }
+                    if (CollectionUtils.isNotEmpty(initializers)) {
+                        try {
+                            for (ConnectionInitializer initializer : initializers) {
+                                initializer.init(connection);
+                            }
+                        } catch (Exception e) {
+                            return TestResult.initScriptFailed(e);
+                        }
+                    }
+                    return TestResult.success();
                 }
-                return TestResult.success();
             }
         } catch (Exception e) {
             Throwable rootCause = ExceptionUtils.getRootCause(e);
