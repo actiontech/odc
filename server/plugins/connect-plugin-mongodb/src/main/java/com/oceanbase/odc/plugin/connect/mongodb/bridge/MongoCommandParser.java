@@ -28,6 +28,10 @@ import org.bson.conversions.Bson;
 public class MongoCommandParser {
     private static final Pattern COMMAND =
             Pattern.compile("^db(?:\\.([a-zA-Z0-9_\\-]+))?\\.([a-zA-Z]+)\\((.*)\\)\\s*;?$", Pattern.DOTALL);
+    private static final Pattern FIND_HEAD =
+            Pattern.compile("^db\\.([a-zA-Z0-9_\\-]+)\\.find\\(", Pattern.DOTALL);
+    private static final Pattern GET_COLLECTION_FIND_HEAD =
+            Pattern.compile("^db\\.getCollection\\(\\s*[\"']([^\"']+)[\"']\\s*\\)\\.find\\(", Pattern.DOTALL);
     private static final Pattern KEEP_ALIVE =
             Pattern.compile("^select\\s+1(?:\\s+from\\s+dual)?\\s*;?$", Pattern.CASE_INSENSITIVE);
     private static final Pattern NEW_DATE =
@@ -47,6 +51,10 @@ public class MongoCommandParser {
         String normalized = normalize(sql);
         if (KEEP_ALIVE.matcher(normalized).matches()) {
             return MongoParsedCommand.runCommand(new Document("ping", 1));
+        }
+        MongoParsedCommand findCommand = tryParseFindWithChain(normalized);
+        if (findCommand != null) {
+            return findCommand;
         }
         Matcher matcher = COMMAND.matcher(normalized);
         if (!matcher.matches()) {
@@ -82,6 +90,68 @@ public class MongoCommandParser {
             default:
                 throw new IllegalArgumentException("Unsupported MongoDB command: " + method);
         }
+    }
+
+    /**
+     * Parse {@code db.coll.find(...).sort(...).skip(n).limit(m)} (and getCollection form). Returns null
+     * when the statement is not a find chain.
+     */
+    private MongoParsedCommand tryParseFindWithChain(String normalized) {
+        Matcher head = FIND_HEAD.matcher(normalized);
+        if (!head.find()) {
+            head = GET_COLLECTION_FIND_HEAD.matcher(normalized);
+            if (!head.find()) {
+                return null;
+            }
+        }
+        String collection = head.group(1);
+        int argsStart = head.end();
+        int argsEnd = findMatchingParen(normalized, argsStart - 1);
+        String args = normalized.substring(argsStart, argsEnd).trim();
+        Document filter = args.isEmpty() ? new Document() : parseDocument(args);
+        String suffix = normalized.substring(argsEnd + 1).trim();
+        if (suffix.endsWith(";")) {
+            suffix = suffix.substring(0, suffix.length() - 1).trim();
+        }
+        Document sort = null;
+        Long skip = null;
+        Long limit = null;
+        int index = 0;
+        while (index < suffix.length()) {
+            if (suffix.charAt(index) != '.') {
+                throw new IllegalArgumentException("Unsupported MongoDB find chain");
+            }
+            index++;
+            int methodStart = index;
+            while (index < suffix.length() && Character.isLetter(suffix.charAt(index))) {
+                index++;
+            }
+            String method = suffix.substring(methodStart, index);
+            if (index >= suffix.length() || suffix.charAt(index) != '(') {
+                throw new IllegalArgumentException("Unsupported MongoDB find chain method: " + method);
+            }
+            int open = index;
+            int close = findMatchingParen(suffix, open);
+            String methodArgs = suffix.substring(open + 1, close).trim();
+            index = close + 1;
+            switch (method) {
+                case "sort":
+                    sort = methodArgs.isEmpty() ? new Document() : parseDocument(methodArgs);
+                    break;
+                case "skip":
+                    skip = Long.parseLong(methodArgs);
+                    break;
+                case "limit":
+                    limit = Long.parseLong(methodArgs);
+                    break;
+                default:
+                    throw new IllegalArgumentException("Unsupported MongoDB find chain method: " + method);
+            }
+            while (index < suffix.length() && Character.isWhitespace(suffix.charAt(index))) {
+                index++;
+            }
+        }
+        return MongoParsedCommand.find(collection, filter, sort, skip, limit);
     }
 
     Document parseDocument(String raw) {

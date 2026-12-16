@@ -161,8 +161,21 @@ class MongoStatementHandler implements InvocationHandler {
         List<Document> rows = new ArrayList<>();
         MongoCollection<Document> collection = context.getDatabase().getCollection(command.getCollection());
         FindIterable<Document> iterable = collection.find(command.getDocument());
+        if (command.getSort() != null && !command.getSort().isEmpty()) {
+            iterable = iterable.sort(command.getSort());
+        }
+        if (command.getSkip() != null && command.getSkip() > 0) {
+            iterable = iterable.skip(command.getSkip().intValue());
+        }
+        long effectiveLimit = -1L;
+        if (command.getLimit() != null && command.getLimit() >= 0) {
+            effectiveLimit = command.getLimit();
+        }
         if (maxRows > 0) {
-            iterable = iterable.limit(maxRows);
+            effectiveLimit = effectiveLimit < 0 ? maxRows : Math.min(effectiveLimit, maxRows);
+        }
+        if (effectiveLimit >= 0) {
+            iterable = iterable.limit((int) effectiveLimit);
         }
         try (MongoCursor<Document> cursor = iterable.iterator()) {
             while (cursor.hasNext()) {

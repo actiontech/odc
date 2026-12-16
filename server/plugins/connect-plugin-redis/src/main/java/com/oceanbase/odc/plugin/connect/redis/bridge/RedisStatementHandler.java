@@ -19,6 +19,10 @@ import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.sql.Connection;
 import java.sql.ResultSet;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 
 class RedisStatementHandler implements InvocationHandler {
     private final Connection connection;
@@ -91,10 +95,36 @@ class RedisStatementHandler implements InvocationHandler {
 
     private boolean execute(String text) throws Exception {
         RedisParsedCommand command = parser.parse(text);
-        Object reply = context.getClient().command(command.parts());
-        RedisTabularResult result = resultMapper.map(command, reply);
+        RedisTabularResult result;
+        if ("SCAN".equals(command.getCommand()) && command.hasPageWindow()) {
+            result = executeScanPageWindow(command);
+        } else {
+            Object reply = context.getClient().command(command.parts());
+            result = resultMapper.map(command, reply);
+        }
         currentResultSet = RedisBridgeUtil.toResultSet(result);
         updateCount = command.isWrite() ? 1 : -1;
         return true;
+    }
+
+    /**
+     * S6 §9.4.3: page-window SCAN — skip {@code OFFSET} keys via cursor walk, collect {@code LIMIT}
+     * keys, stop early. Never materializes the full matching keyspace for JVM slicing.
+     */
+    private RedisTabularResult executeScanPageWindow(RedisParsedCommand command) throws Exception {
+        long offset = command.getPageOffset() == null ? 0L : command.getPageOffset();
+        long limit = command.getPageLimit() == null ? 0L : command.getPageLimit();
+        if (limit <= 0) {
+            return new RedisTabularResult(Arrays.asList("cursor", "key"), Arrays.asList("VARCHAR", "VARCHAR"),
+                    Collections.emptyList());
+        }
+        List<String> pageKeys =
+                RedisScanHelper.scanPageWindow(context.getClient(), command.getArgs(), offset, limit);
+        // Preserve cursor-walk order so page windows stay disjoint and repeatable.
+        List<List<Object>> rows = new ArrayList<>(pageKeys.size());
+        for (String key : pageKeys) {
+            rows.add(Arrays.asList("0", key));
+        }
+        return new RedisTabularResult(Arrays.asList("cursor", "key"), Arrays.asList("VARCHAR", "VARCHAR"), rows);
     }
 }

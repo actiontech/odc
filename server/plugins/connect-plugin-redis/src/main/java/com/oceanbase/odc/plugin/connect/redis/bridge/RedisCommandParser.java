@@ -38,7 +38,59 @@ public class RedisCommandParser {
         if (DENYLIST.contains(command)) {
             throw new IllegalArgumentException("unsupported redis command: " + command);
         }
-        return new RedisParsedCommand(command, tokens.subList(1, tokens.size()), WRITE_COMMANDS.contains(command));
+        List<String> rawArgs = new ArrayList<>(tokens.subList(1, tokens.size()));
+        Long pageOffset = null;
+        Long pageLimit = null;
+        if ("SCAN".equals(command) || "SSCAN".equals(command) || "HSCAN".equals(command) || "ZSCAN".equals(command)) {
+            PageWindowExt ext = stripPageWindowArgs(rawArgs);
+            pageOffset = ext.offset;
+            pageLimit = ext.limit;
+        }
+        return new RedisParsedCommand(command, rawArgs, WRITE_COMMANDS.contains(command), pageOffset, pageLimit);
+    }
+
+    /**
+     * Strip ODC-only {@code OFFSET}/{@code LIMIT} tokens from SCAN-family args so they are never sent
+     * on the Redis wire protocol.
+     */
+    static PageWindowExt stripPageWindowArgs(List<String> args) {
+        Long offset = null;
+        Long limit = null;
+        for (int i = 0; i < args.size();) {
+            String token = args.get(i);
+            if (token == null) {
+                i++;
+                continue;
+            }
+            String upper = token.toUpperCase(Locale.ROOT);
+            if (("OFFSET".equals(upper) || "LIMIT".equals(upper)) && i + 1 < args.size()) {
+                Long value = parseNonNegativeLong(args.get(i + 1));
+                if (value != null) {
+                    if ("OFFSET".equals(upper)) {
+                        offset = value;
+                    } else {
+                        limit = value;
+                    }
+                    args.remove(i);
+                    args.remove(i);
+                    continue;
+                }
+            }
+            i++;
+        }
+        return new PageWindowExt(offset, limit);
+    }
+
+    private static Long parseNonNegativeLong(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return null;
+        }
+        try {
+            long value = Long.parseLong(raw);
+            return value >= 0 ? value : null;
+        } catch (NumberFormatException ex) {
+            return null;
+        }
     }
 
     static List<String> tokenize(String text) {
@@ -90,5 +142,15 @@ public class RedisCommandParser {
             tokens.add(current.toString());
         }
         return tokens;
+    }
+
+    static final class PageWindowExt {
+        final Long offset;
+        final Long limit;
+
+        PageWindowExt(Long offset, Long limit) {
+            this.offset = offset;
+            this.limit = limit;
+        }
     }
 }

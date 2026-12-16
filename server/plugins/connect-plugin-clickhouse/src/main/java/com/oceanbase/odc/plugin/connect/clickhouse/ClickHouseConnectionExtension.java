@@ -77,9 +77,18 @@ public class ClickHouseConnectionExtension extends OBMySQLConnectionExtension {
     protected Map<String, String> appendDefaultJdbcUrlParameters(Map<String, String> jdbcUrlParams) {
         // Drop MySQL/OB client params injected by OBConsoleDataSourceFactory.
         // compress=0 avoids LZ4 RowBinary magic mismatches on HTTP 8123.
+        // clickhouse-jdbc 0.4.6 runs getServerInfo via currentUser(); CH <20.7 lacks that
+        // function. Preset server_version/server_time_zone skips the probe (driver requires
+        // ≥20.7; values are connection metadata only and do not change LIMIT/OFFSET semantics).
+        // CH 18 ignores X-ClickHouse-Format; force TabSeparated via format + custom_settings
+        // default_format so result parsing matches what the server actually returns.
         Map<String, String> clickhouseParams = new HashMap<>();
         clickhouseParams.put("compress", "0");
         clickhouseParams.put("ssl", "false");
+        clickhouseParams.put("server_version", "20.7");
+        clickhouseParams.put("server_time_zone", "UTC");
+        clickhouseParams.put("format", "TabSeparatedWithNamesAndTypes");
+        clickhouseParams.put("custom_settings", "default_format=TabSeparatedWithNamesAndTypes");
         if (jdbcUrlParams != null) {
             for (Map.Entry<String, String> entry : jdbcUrlParams.entrySet()) {
                 if (entry.getKey() == null) {
@@ -88,7 +97,11 @@ public class ClickHouseConnectionExtension extends OBMySQLConnectionExtension {
                 if ("ssl".equalsIgnoreCase(entry.getKey())
                         || "compress".equalsIgnoreCase(entry.getKey())
                         || "socket_timeout".equalsIgnoreCase(entry.getKey())
-                        || "connect_timeout".equalsIgnoreCase(entry.getKey())) {
+                        || "connect_timeout".equalsIgnoreCase(entry.getKey())
+                        || "server_version".equalsIgnoreCase(entry.getKey())
+                        || "server_time_zone".equalsIgnoreCase(entry.getKey())
+                        || "format".equalsIgnoreCase(entry.getKey())
+                        || "custom_settings".equalsIgnoreCase(entry.getKey())) {
                     clickhouseParams.put(entry.getKey(), entry.getValue());
                 }
             }

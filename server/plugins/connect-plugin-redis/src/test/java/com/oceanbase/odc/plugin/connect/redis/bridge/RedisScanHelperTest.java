@@ -41,4 +41,23 @@ public class RedisScanHelperTest {
     public void parseScanKeys_empty() {
         Assert.assertTrue(RedisScanHelper.parseScanKeys(Collections.emptyList()).isEmpty());
     }
+
+    @Test
+    public void buildScanParts_replacesCursorAndCountHint() {
+        List<String> parts = RedisScanHelper.buildScanParts("42",
+                Arrays.asList("0", "MATCH", "odc_page_fetch_demo:k:*", "COUNT", "1000"), 500);
+        Assert.assertEquals("SCAN", parts.get(0));
+        Assert.assertEquals("42", parts.get(1));
+        Assert.assertTrue(parts.contains("MATCH"));
+        Assert.assertTrue(parts.contains("odc_page_fetch_demo:k:*"));
+        int countIdx = parts.indexOf("COUNT");
+        Assert.assertTrue(countIdx > 0);
+        Assert.assertEquals("500", parts.get(countIdx + 1));
+    }
+
+    @Test
+    public void parseScanCursor_readsFirstElement() {
+        Assert.assertEquals("7", RedisScanHelper.parseScanCursor(Arrays.asList("7", Arrays.asList("k1"))));
+        Assert.assertEquals("0", RedisScanHelper.parseScanCursor(Collections.emptyList()));
+    }
 }

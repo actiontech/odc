@@ -42,6 +42,17 @@ public class AbstractSyntaxTreeFactoriesTest {
         cases.put(DialectType.TIDB, OBMySQLAstFactory.class);
         cases.put(DialectType.GBASE_8A, OBMySQLAstFactory.class);
         cases.put(DialectType.OB_ORACLE, OBOracleAstFactory.class);
+        cases.put(DialectType.POSTGRESQL, OBMySQLAstFactory.class);
+        cases.put(DialectType.GAUSSDB, OBMySQLAstFactory.class);
+        cases.put(DialectType.CLICKHOUSE, OBMySQLAstFactory.class);
+        // S6 §9.4.5 AC-016 remaining dialects
+        cases.put(DialectType.HIVE, OBMySQLAstFactory.class);
+        cases.put(DialectType.SQL_SERVER, OBMySQLAstFactory.class);
+        cases.put(DialectType.DB2, OBMySQLAstFactory.class);
+        cases.put(DialectType.HANA, OBMySQLAstFactory.class);
+        cases.put(DialectType.ORACLE, OBOracleAstFactory.class);
+        cases.put(DialectType.DM, OBOracleAstFactory.class);
+        cases.put(DialectType.KINGBASE, OBOracleAstFactory.class);
 
         for (Map.Entry<DialectType, Class<? extends AbstractSyntaxTreeFactory>> entry : cases.entrySet()) {
             AbstractSyntaxTreeFactory factory = AbstractSyntaxTreeFactories.getAstFactory(entry.getKey(), 0);
@@ -55,5 +66,7 @@ public class AbstractSyntaxTreeFactoriesTest {
     public void getAstFactory_unknownDialect_returnsNull() {
         AbstractSyntaxTreeFactory factory = AbstractSyntaxTreeFactories.getAstFactory(DialectType.UNKNOWN, 0);
         Assert.assertNull("Factory should be null for UNKNOWN dialect", factory);
+        Assert.assertNull("Factory should be null for FILE_SYSTEM",
+                AbstractSyntaxTreeFactories.getAstFactory(DialectType.FILE_SYSTEM, 0));
     }
 }
