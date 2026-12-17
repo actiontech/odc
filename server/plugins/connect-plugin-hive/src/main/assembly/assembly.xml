@@ -13,14 +13,22 @@
         </fileSet>
     </fileSets>
     <dependencySets>
+        <!-- Unpack driver classes into plugin root: JarPluginLoader does not auto-mount nested lib/*.jar.
+             Same pattern as connect-plugin-clickhouse / connect-plugin-kingbase.
+             Exclude unshaded org/slf4j to avoid PluginClassLoader vs app LinkageError. -->
         <dependencySet>
             <scope>compile</scope>
             <useProjectArtifact>false</useProjectArtifact>
-            <unpack>false</unpack>
-            <outputDirectory>lib</outputDirectory>
+            <unpack>true</unpack>
+            <outputDirectory>/</outputDirectory>
             <includes>
-                <include>org.apache.hive:hive-jdbc:jar:standalone:*</include>
+                <include>org.apache.kyuubi:kyuubi-hive-jdbc-shaded:jar:*</include>
             </includes>
+            <unpackOptions>
+                <excludes>
+                    <exclude>org/slf4j/**</exclude>
+                </excludes>
+            </unpackOptions>
         </dependencySet>
     </dependencySets>
 </assembly>

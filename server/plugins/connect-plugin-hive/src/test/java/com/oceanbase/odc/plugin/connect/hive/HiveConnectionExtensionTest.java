@@ -56,17 +56,17 @@ public class HiveConnectionExtensionTest {
                 {
                         "basic connection with default schema",
                         "h", 10000, "default",
-                        "jdbc:hive2://h:10000/default;socketTimeout=30"
+                        "jdbc:hive2://h:10000/default;socketTimeout=30000"
                 },
                 {
                         "connection without schema",
                         "h", 10000, null,
-                        "jdbc:hive2://h:10000/;socketTimeout=30"
+                        "jdbc:hive2://h:10000/;socketTimeout=30000"
                 },
                 {
                         "connection with custom database",
                         "h", 10000, "mydb",
-                        "jdbc:hive2://h:10000/mydb;socketTimeout=30"
+                        "jdbc:hive2://h:10000/mydb;socketTimeout=30000"
                 }
         });
     }
@@ -86,6 +86,6 @@ public class HiveConnectionExtensionTest {
     @Test
     public void testDriverClassName() {
         HiveConnectionExtension extension = new HiveConnectionExtension();
-        Assert.assertEquals("org.apache.hive.jdbc.HiveDriver", extension.getDriverClassName());
+        Assert.assertEquals("org.apache.kyuubi.jdbc.KyuubiHiveDriver", extension.getDriverClassName());
     }
 }

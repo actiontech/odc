@@ -156,7 +156,7 @@ public class OdcConstants {
     /**
      * Hive driver class name
      */
-    public static final String HIVE_DRIVER_CLASS_NAME = "org.apache.hive.jdbc.HiveDriver";
+    public static final String HIVE_DRIVER_CLASS_NAME = "org.apache.kyuubi.jdbc.KyuubiHiveDriver";
     public static final String HIVE_DEFAULT_SCHEMA = "default";
     public static final int HIVE_DEFAULT_PORT = 10000;
     /**

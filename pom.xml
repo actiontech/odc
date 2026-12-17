@@ -54,14 +54,15 @@
         <hibernate.jpamodelgen.version>5.6.3.Final</hibernate.jpamodelgen.version>
         <mybatis-spring-boot.version>2.1.1</mybatis-spring-boot.version>
         <mybatis.version>3.5.6</mybatis.version>
-        <tomcat-embed.version>9.0.109</tomcat-embed.version>
+        <tomcat-embed.version>9.0.121</tomcat-embed.version>
         <springcloud.version>2021.0.7</springcloud.version>
         <spring-cloud-config-server.version>3.1.4</spring-cloud-config-server.version>
         <spring-cloud-starter-config.version>2.2.1.RELEASE</spring-cloud-starter-config.version>
         <spring-cloud-context.version>3.1.5</spring-cloud-context.version>
         <spring-cloud-starter-bootstrap.version>3.1.0</spring-cloud-starter-bootstrap.version>
         <jasypt-spring-boot-starter.version>3.0.4</jasypt-spring-boot-starter.version>
-        <thymeleaf-spring5.version>3.0.13.RELEASE</thymeleaf-spring5.version>
+        <thymeleaf-spring5.version>3.1.5.RELEASE</thymeleaf-spring5.version>
+        <thymeleaf.version>3.1.5.RELEASE</thymeleaf.version>
         <hutool.version>5.8.23</hutool.version>
         <spring-session-jdbc.version>2.2.1.RELEASE</spring-session-jdbc.version>
         <h2.version>2.1.214</h2.version>
@@ -102,9 +103,8 @@
         <pf4j.version>3.10.0</pf4j.version>
         <bcpkix-jdk15on.version>1.64</bcpkix-jdk15on.version>
         <alibaba-dingtalk-service-sdk.version>2.0.0</alibaba-dingtalk-service-sdk.version>
-        <org.apache.tika.version>2.7.0</org.apache.tika.version>
         <fasterxml.woodstox.version>6.4.0</fasterxml.woodstox.version>
-        <groovy-all.version>2.4.7</groovy-all.version>
+        <groovy-all.version>2.4.21</groovy-all.version>
         <org.locationtech.jts.version>1.16.1</org.locationtech.jts.version>
         <org.json.version>20230618</org.json.version>
 
@@ -157,7 +157,7 @@
         <jwt.version>3.9.0</jwt.version>
         <okhttp.version>4.11.0</okhttp.version>
         <jgit.version>5.13.3.202401111512-r</jgit.version>
-        <bouncycastle.jdk18.version>1.76</bouncycastle.jdk18.version>
+        <bouncycastle.jdk18.version>1.85</bouncycastle.jdk18.version>
         <bouncycastle.jdk15.version>1.70</bouncycastle.jdk15.version>
         <commons-codec.version>1.15</commons-codec.version>
         <registry-prometheus.version>1.9.5</registry-prometheus.version>
@@ -276,6 +276,11 @@
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-starter-thymeleaf</artifactId>
                 <version>${springboot.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.thymeleaf</groupId>
+                <artifactId>thymeleaf</artifactId>
+                <version>${thymeleaf.version}</version>
             </dependency>
             <dependency>
                 <groupId>org.thymeleaf</groupId>
@@ -833,11 +838,6 @@
                 <groupId>org.apache.poi</groupId>
                 <artifactId>poi-ooxml</artifactId>
                 <version>${org.apache.poi.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>org.apache.tika</groupId>
-                <artifactId>tika-core</artifactId>
-                <version>${org.apache.tika.version}</version>
             </dependency>
             <dependency>
                 <groupId>org.locationtech.jts</groupId>

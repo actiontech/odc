@@ -31,7 +31,6 @@
                 <include>com.sun.xml.bind:jaxb-impl:jar:</include>
                 <include>com.sun.xml.bind:jaxb-core:jar:</include>
                 <include>com.fasterxml.woodstox:woodstox-core:jar:</include>
-                <include>org.apache.tika:tika-core:jar:</include>
                 <include>com.aliyun.oss:aliyun-sdk-oss:jar:</include>
                 <include>com.alipay.sdk:alipay-sdk-java:jar:</include>
                 <include>commons-logging:commons-logging:jar:</include>
