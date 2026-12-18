@@ -20,6 +20,15 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import javax.annotation.PreDestroy;
 
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -54,13 +63,16 @@ import lombok.extern.slf4j.Slf4j;
 
 /**
  * Fetch connection status in async mode, for performance purpose
- * 
+ *
  * @author yizhou.xw
  * @version : ConnectionStatusManager.java, v 0.1 2021-07-28 13:09
  */
 @Slf4j
 @Service
 public class ConnectionStatusManager {
+
+    private static final int MAX_BACKOFF_MULTIPLIER_EXPONENT = 4;
+    private static final long MAX_BACKOFF_SECONDS = 1800L;
 
     @Value("${odc.connect.statusCheckIntervalSeconds:120}")
     private long statusCheckIntervalSeconds = 120L;
@@ -70,6 +82,18 @@ public class ConnectionStatusManager {
 
     @Value("${odc.connect.removeExpiredIntervalSeconds:60}")
     private long removeExpiredIntervalSeconds = 60L;
+
+    /**
+     * Hard timeout for a single CheckTask future; cancel(true) on exceed.
+     */
+    @Value("${odc.connect.statusCheckTimeoutSeconds:15}")
+    private long statusCheckTimeoutSeconds = 15L;
+
+    /**
+     * If still TESTING beyond this stay window, expose UNKNOWN to stop endless spinning.
+     */
+    @Value("${odc.connect.statusTestingMaxStaySeconds:25}")
+    private long statusTestingMaxStaySeconds = 25L;
 
     @Autowired
     private ConnectionTesting connectionTesting;
@@ -87,6 +111,17 @@ public class ConnectionStatusManager {
     private final Map<CheckKey, CheckState> connect2State = new ConcurrentHashMap<>();
     private volatile long nextRemoveExpiredTimeMillis = 0;
 
+    private final ScheduledExecutorService timeoutScheduler = new ScheduledThreadPoolExecutor(1, r -> {
+        Thread t = new Thread(r, "connection-status-check-timeout");
+        t.setDaemon(true);
+        return t;
+    });
+
+    @PreDestroy
+    public void shutdownTimeoutScheduler() {
+        timeoutScheduler.shutdownNow();
+    }
+
     CheckState getAndRefreshStatus(ConnectionConfig connection) {
         PreConditions.notNull(connection, "connection");
         if (Objects.nonNull(connection.getEnabled()) && !connection.getEnabled()) {
@@ -103,9 +138,9 @@ public class ConnectionStatusManager {
         CheckState checkState = connect2State.computeIfAbsent(checkKey, t -> new CheckState());
         long currentTimeMillis = systemTimeService.currentTimeMillis();
         synchronized (checkState) {
-            if ((checkState.nextCheckTimeMillis <= currentTimeMillis)
-                    && (statusCheckExecutor.getMaxPoolSize() - statusCheckExecutor.getActiveCount() > 0)) {
-                statusCheckExecutor.submit(new CheckTask(connection, checkState));
+            maybeDegradeStaleTesting(checkState, currentTimeMillis);
+            if (!checkState.inFlight && checkState.nextCheckTimeMillis <= currentTimeMillis) {
+                submitCheckTask(connection, checkState, currentTimeMillis);
             }
             checkState.lastAccessTimeMillis = currentTimeMillis;
         }
@@ -118,6 +153,58 @@ public class ConnectionStatusManager {
      */
     void clear() {
         connect2State.clear();
+    }
+
+    private void submitCheckTask(ConnectionConfig connection, CheckState checkState, long currentTimeMillis) {
+        checkState.inFlight = true;
+        checkState.timedOut = false;
+        checkState.testingSinceMillis = currentTimeMillis;
+        if (checkState.status != ConnectionStatus.ACTIVE && checkState.status != ConnectionStatus.INACTIVE) {
+            checkState.status = ConnectionStatus.TESTING;
+        }
+        CheckTask checkTask = new CheckTask(connection, checkState);
+        Future<ConnectionTestResult> future;
+        try {
+            future = statusCheckExecutor.submit(checkTask);
+        } catch (RejectedExecutionException ex) {
+            checkState.inFlight = false;
+            log.warn(
+                    "Reject connection status check task, connectionId={}, active={}, poolSize={}, queueSize={}, reason={}",
+                    connection.getId(), statusCheckExecutor.getActiveCount(), statusCheckExecutor.getPoolSize(),
+                    statusCheckExecutor.getThreadPoolExecutor() == null ? -1
+                            : statusCheckExecutor.getThreadPoolExecutor().getQueue().size(),
+                    ex.getMessage());
+            applyFailureBackoff(checkState, currentTimeMillis);
+            if (checkState.status == ConnectionStatus.TESTING) {
+                checkState.status = ConnectionStatus.UNKNOWN;
+            }
+            return;
+        }
+        checkTask.attachTimeoutWatch(future);
+    }
+
+    private void maybeDegradeStaleTesting(CheckState checkState, long currentTimeMillis) {
+        if (checkState.status != ConnectionStatus.TESTING) {
+            return;
+        }
+        long since = checkState.testingSinceMillis > 0 ? checkState.testingSinceMillis
+                : checkState.lastAccessTimeMillis;
+        if (since > 0 && currentTimeMillis - since >= statusTestingMaxStaySeconds * 1000L) {
+            checkState.status = ConnectionStatus.UNKNOWN;
+            log.info("Degrade stale TESTING status to UNKNOWN, stayMs={}", currentTimeMillis - since);
+        }
+    }
+
+    private void applyFailureBackoff(CheckState checkState, long currentTimeMillis) {
+        int failures = checkState.consecutiveFailures.incrementAndGet();
+        int exponent = Math.min(Math.max(failures - 1, 0), MAX_BACKOFF_MULTIPLIER_EXPONENT);
+        long backoffSeconds = Math.min(statusCheckIntervalSeconds << exponent, MAX_BACKOFF_SECONDS);
+        checkState.nextCheckTimeMillis = currentTimeMillis + backoffSeconds * 1000L;
+    }
+
+    private void applySuccessInterval(CheckState checkState, long currentTimeMillis) {
+        checkState.consecutiveFailures.set(0);
+        checkState.nextCheckTimeMillis = currentTimeMillis + statusCheckIntervalSeconds * 1000L;
     }
 
     private void removeExpired(long currentTimeMillis) {
@@ -169,11 +256,24 @@ public class ConnectionStatusManager {
         private long nextCheckTimeMillis;
         @Getter(AccessLevel.NONE)
         private long lastAccessTimeMillis;
+        @JsonIgnore
+        @Getter(AccessLevel.NONE)
+        private volatile boolean inFlight;
+        @JsonIgnore
+        @Getter(AccessLevel.NONE)
+        private long testingSinceMillis;
+        @JsonIgnore
+        @Getter(AccessLevel.NONE)
+        private final AtomicInteger consecutiveFailures = new AtomicInteger(0);
+        @JsonIgnore
+        @Getter(AccessLevel.NONE)
+        private volatile boolean timedOut;
 
         public CheckState() {
             this.status = ConnectionStatus.TESTING;
             this.nextCheckTimeMillis = 0L;
             this.lastAccessTimeMillis = System.currentTimeMillis();
+            this.testingSinceMillis = this.lastAccessTimeMillis;
         }
 
         public static CheckState of(@NonNull ConnectionStatus status) {
@@ -195,26 +295,67 @@ public class ConnectionStatusManager {
             }
             return this.errorCode.getLocalizedMessage(this.args);
         }
+
+        /**
+         * Visible for unit tests.
+         */
+        boolean isInFlight() {
+            return inFlight;
+        }
+
+        int getConsecutiveFailures() {
+            return consecutiveFailures.get();
+        }
+
+        long getNextCheckTimeMillis() {
+            return nextCheckTimeMillis;
+        }
     }
 
     private class CheckTask implements Callable<ConnectionTestResult> {
         final TestConnectionReq testConnectionReq;
         final CheckState checkState;
         final User user;
+        final Long connectionId;
+        private volatile ScheduledFuture<?> timeoutFuture;
 
         CheckTask(ConnectionConfig connection, CheckState checkState) {
             this.testConnectionReq = buildTestConnectionReq(connection);
             this.user = authenticationFacade.currentUser();
             this.checkState = checkState;
+            this.connectionId = connection.getId();
+        }
+
+        void attachTimeoutWatch(Future<ConnectionTestResult> future) {
+            this.timeoutFuture = timeoutScheduler.schedule(() -> onHardTimeout(future),
+                    statusCheckTimeoutSeconds, TimeUnit.SECONDS);
+        }
+
+        private void onHardTimeout(Future<ConnectionTestResult> future) {
+            if (future.isDone()) {
+                return;
+            }
+            boolean cancelled = future.cancel(true);
+            log.warn("Connection status check hard-timeout, connectionId={}, cancelled={}, timeoutSeconds={}",
+                    connectionId, cancelled, statusCheckTimeoutSeconds);
+            long now = systemTimeService.currentTimeMillis();
+            synchronized (checkState) {
+                checkState.timedOut = true;
+                checkState.status = ConnectionStatus.INACTIVE;
+                checkState.errorCode = null;
+                checkState.args = null;
+                applyFailureBackoff(checkState, now);
+                checkState.inFlight = false;
+            }
         }
 
         @Override
         public ConnectionTestResult call() {
-            checkState.nextCheckTimeMillis = systemTimeService.currentTimeMillis() + statusCheckIntervalSeconds * 1000L;
             ConnectionTestResult result;
-            Long connectionId = this.testConnectionReq.getId();
             try {
-                SecurityContextUtils.setCurrentUser(this.user);
+                if (this.user != null) {
+                    SecurityContextUtils.setCurrentUser(this.user);
+                }
                 result = connectionTesting.test(this.testConnectionReq);
             } catch (Exception e) {
                 result = new ConnectionTestResult(TestResult.unknownError(e), null);
@@ -223,8 +364,29 @@ public class ConnectionStatusManager {
             } finally {
                 SecurityContextUtils.clear();
             }
-            this.checkState.refresh(result);
+            long now = systemTimeService.currentTimeMillis();
+            synchronized (checkState) {
+                if (checkState.timedOut) {
+                    checkState.inFlight = false;
+                } else {
+                    this.checkState.refresh(result);
+                    if (result.isActive()) {
+                        applySuccessInterval(checkState, now);
+                    } else {
+                        applyFailureBackoff(checkState, now);
+                    }
+                    checkState.inFlight = false;
+                }
+            }
+            cancelTimeoutWatch();
             return result;
+        }
+
+        private void cancelTimeoutWatch() {
+            ScheduledFuture<?> watch = this.timeoutFuture;
+            if (watch != null) {
+                watch.cancel(false);
+            }
         }
     }
 

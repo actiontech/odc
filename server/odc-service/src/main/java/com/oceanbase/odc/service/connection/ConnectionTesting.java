@@ -16,6 +16,7 @@
 package com.oceanbase.odc.service.connection;
 
 import java.util.Arrays;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
 
@@ -78,6 +79,18 @@ public class ConnectionTesting {
     private FileSystemConnectionTester fileSystemConnectionTesting;
     @Value("${odc.sdk.test-connect.query-timeout-seconds:2}")
     private int queryTimeoutSeconds = 2;
+
+    /**
+     * Socket-level connect timeout for status/test probes (milliseconds for most drivers).
+     */
+    @Value("${odc.connect.test.connect-timeout-millis:5000}")
+    private int connectTimeoutMillis = 5000;
+
+    /**
+     * Socket-level read timeout for status/test probes (milliseconds for most drivers).
+     */
+    @Value("${odc.connect.test.socket-timeout-millis:10000}")
+    private int socketTimeoutMillis = 10000;
 
     public ConnectionTestResult test(@NotNull @Valid TestConnectionReq req) {
         PreConditions.notNull(req, "req");
@@ -190,6 +203,8 @@ public class ConnectionTesting {
 
             JdbcUrlProperty jdbcUrlProperties = getJdbcUrlProperties(config, schema);
             Properties testConnectionProperties = getTestConnectionProperties(config);
+            DialectType dialectType = (type != null) ? type.getDialectType() : DialectType.OB_MYSQL;
+            applySocketTimeouts(dialectType, jdbcUrlProperties.getJdbcParameters(), testConnectionProperties);
 
             TestResult result = connectionExtensionPoint.test(
                     connectionExtensionPoint.generateJdbcUrl(jdbcUrlProperties),
@@ -262,6 +277,47 @@ public class ConnectionTesting {
         return ConnectionPropertiesBuilder.getBuilder().user(OBConsoleDataSourceFactory.getUsername(config))
                 .password(OBConsoleDataSourceFactory.getPassword(config)).userRole(config.getUserRole())
                 .build();
+    }
+
+    /**
+     * Inject dialect-aware connect/socket timeouts so TCP/SSL handshake cannot block forever. Write a
+     * timeout key only when it is absent on the jdbc Map / Properties, so user-provided connectTimeout
+     * / socketTimeout (and Oracle / SQLServer dialect keys) stay unchanged.
+     */
+    void applySocketTimeouts(DialectType dialectType, Map<String, String> jdbcParams, Properties properties) {
+        DialectType dialect = dialectType == null ? DialectType.OB_MYSQL : dialectType;
+        int connectMs = Math.max(connectTimeoutMillis, 1);
+        int socketMs = Math.max(socketTimeoutMillis, 1);
+        int connectSec = Math.max(connectMs / 1000, 1);
+        int socketSec = Math.max(socketMs / 1000, 1);
+
+        if (dialect.isPostgreSql() || dialect.isKingBase()) {
+            // PostgreSQL JDBC: connectTimeout / socketTimeout are in seconds.
+            putTimeout(jdbcParams, properties, "connectTimeout", String.valueOf(connectSec));
+            putTimeout(jdbcParams, properties, "socketTimeout", String.valueOf(socketSec));
+        } else if (dialect.isOracle()) {
+            putTimeout(jdbcParams, properties, "oracle.net.CONNECT_TIMEOUT", String.valueOf(connectMs));
+            putTimeout(jdbcParams, properties, "oracle.jdbc.ReadTimeout", String.valueOf(socketMs));
+        } else if (dialect.isSqlServer()) {
+            putTimeout(jdbcParams, properties, "loginTimeout", String.valueOf(connectSec));
+            putTimeout(jdbcParams, properties, "socketTimeout", String.valueOf(socketMs));
+        } else if (dialect.isDb2() || dialect.isDm() || dialect.isHana()) {
+            putTimeout(jdbcParams, properties, "loginTimeout", String.valueOf(connectSec));
+            putTimeout(jdbcParams, properties, "socketTimeout", String.valueOf(socketSec));
+        } else {
+            // MySQL / OB / Doris / TiDB / ClickHouse / Hive / GBase / fallback: milliseconds.
+            putTimeout(jdbcParams, properties, "connectTimeout", String.valueOf(connectMs));
+            putTimeout(jdbcParams, properties, "socketTimeout", String.valueOf(socketMs));
+        }
+    }
+
+    private void putTimeout(Map<String, String> jdbcParams, Properties properties, String key, String value) {
+        if (jdbcParams != null && !jdbcParams.containsKey(key)) {
+            jdbcParams.put(key, value);
+        }
+        if (properties != null && !properties.containsKey(key)) {
+            properties.setProperty(key, value);
+        }
     }
 
     private ConnectionConfig reqToConnectionConfig(TestConnectionReq req) {
