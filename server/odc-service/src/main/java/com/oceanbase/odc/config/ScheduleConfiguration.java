@@ -51,14 +51,21 @@ public class ScheduleConfiguration {
         ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
         executor.setCorePoolSize(CORE_NUMBER * 2);
         executor.setMaxPoolSize(CORE_NUMBER * 10);
-        executor.setQueueCapacity(0);
+        // Bounded queue: absorb short bursts; reject with warn instead of silent DiscardPolicy.
+        executor.setQueueCapacity(200);
         executor.setThreadNamePrefix("connection-status-check-");
         executor.setWaitForTasksToCompleteOnShutdown(true);
         executor.setAwaitTerminationSeconds(5);
         executor.setTaskDecorator(new TraceDecorator<>());
-        executor.setRejectedExecutionHandler(new ThreadPoolExecutor.DiscardPolicy());
+        executor.setRejectedExecutionHandler((r, e) -> {
+            log.warn(
+                    "connectionStatusCheckExecutor rejected task, active={}, poolSize={}, queueSize={}, completed={}",
+                    e.getActiveCount(), e.getPoolSize(), e.getQueue().size(), e.getCompletedTaskCount());
+            throw new java.util.concurrent.RejectedExecutionException(
+                    "connectionStatusCheckExecutor queue is full");
+        });
         executor.initialize();
-        log.info("connectionStatusCheckExecutor initialized");
+        log.info("connectionStatusCheckExecutor initialized, queueCapacity=200");
         return executor;
     }
 
