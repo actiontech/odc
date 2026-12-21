@@ -203,8 +203,137 @@ public class ConnectionStatusManagerTest {
         Assert.assertNotEquals(ConnectionStatus.TESTING, checkState.getStatus());
         Assert.assertTrue(checkState.getStatus() == ConnectionStatus.INACTIVE
                 || checkState.getStatus() == ConnectionStatus.UNKNOWN);
-        Assert.assertFalse(checkState.isInFlight());
         Assert.assertTrue(checkState.getConsecutiveFailures() >= 1);
+        TimeUnit.SECONDS.sleep(3L);
+        Assert.assertFalse("inFlight should clear after CheckTask actually finishes", checkState.isInFlight());
+    }
+
+    @Test
+    public void getAndRefreshStatus_HardTimeout_ThreadStillRunning_DoesNotSubmitAgain() throws Exception {
+        ReflectionTestUtils.setField(statusManager, "statusCheckTimeoutSeconds", 1L);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger invocations = new AtomicInteger();
+        when(connectionTesting.test(any(TestConnectionReq.class))).thenAnswer(invocation -> {
+            invocations.incrementAndGet();
+            started.countDown();
+            awaitIgnoringInterrupt(release);
+            return ConnectionTestResult.success(null);
+        });
+
+        ConnectionConfig connection = newConnection();
+        CheckState first = statusManager.getAndRefreshStatus(connection);
+        try {
+            Assert.assertTrue("check task should start", started.await(5, TimeUnit.SECONDS));
+            TimeUnit.SECONDS.sleep(2L);
+
+            CheckState afterTimeout = statusManager.getAndRefreshStatus(connection);
+            Assert.assertEquals(ConnectionStatus.INACTIVE, afterTimeout.getStatus());
+            Assert.assertTrue("physical thread still running, inFlight must stay occupied", first.isInFlight());
+            Assert.assertEquals(1, invocations.get());
+
+            ReflectionTestUtils.setField(statusManager, "statusCheckIntervalSeconds", 0L);
+            statusManager.getAndRefreshStatus(connection);
+            Assert.assertEquals("must not submit another probe while previous thread is alive", 1, invocations.get());
+        } finally {
+            release.countDown();
+        }
+        TimeUnit.SECONDS.sleep(1L);
+        Assert.assertFalse(first.isInFlight());
+    }
+
+    @Test
+    public void getAndRefreshStatus_Error_ReleasesInFlight() throws Exception {
+        ReflectionTestUtils.setField(statusManager, "statusCheckIntervalSeconds", 0L);
+        AtomicInteger invocations = new AtomicInteger();
+        when(connectionTesting.test(any(TestConnectionReq.class))).thenAnswer(invocation -> {
+            invocations.incrementAndGet();
+            throw new AssertionError("probe boom");
+        });
+
+        ConnectionConfig connection = newConnection();
+        CheckState first = statusManager.getAndRefreshStatus(connection);
+        TimeUnit.SECONDS.sleep(1L);
+        Assert.assertFalse("Error path must release inFlight", first.isInFlight());
+        Assert.assertEquals(ConnectionStatus.INACTIVE, first.getStatus());
+        Assert.assertTrue(first.getConsecutiveFailures() >= 1);
+
+        statusManager.getAndRefreshStatus(connection);
+        TimeUnit.SECONDS.sleep(1L);
+        Assert.assertTrue("datasource must be probe-able again after Error", invocations.get() >= 2);
+        Assert.assertFalse(first.isInFlight());
+    }
+
+    @Test
+    public void getAndRefreshStatus_StaleResult_DoesNotOverwriteNewerTimeout() throws Exception {
+        ReflectionTestUtils.setField(statusManager, "statusCheckTimeoutSeconds", 1L);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        when(connectionTesting.test(any(TestConnectionReq.class))).thenAnswer(invocation -> {
+            started.countDown();
+            awaitIgnoringInterrupt(release);
+            return ConnectionTestResult.success(null);
+        });
+
+        ConnectionConfig connection = newConnection();
+        CheckState checkState = statusManager.getAndRefreshStatus(connection);
+        try {
+            Assert.assertTrue(started.await(5, TimeUnit.SECONDS));
+            TimeUnit.SECONDS.sleep(2L);
+
+            CheckState afterTimeout = statusManager.getAndRefreshStatus(connection);
+            Assert.assertEquals(ConnectionStatus.INACTIVE, afterTimeout.getStatus());
+        } finally {
+            release.countDown();
+        }
+        TimeUnit.SECONDS.sleep(1L);
+        Assert.assertEquals("stale success must not overwrite timeout degrade",
+                ConnectionStatus.INACTIVE, checkState.getStatus());
+        Assert.assertFalse(checkState.isInFlight());
+    }
+
+    @Test
+    public void getAndRefreshStatus_QueuedBeyondHardTimeout_DoesNotFailBeforeStart() throws Exception {
+        replaceExecutorWithSingleThread();
+        ReflectionTestUtils.setField(statusManager, "statusCheckTimeoutSeconds", 1L);
+        CountDownLatch occupyStarted = new CountDownLatch(1);
+        CountDownLatch occupyRelease = new CountDownLatch(1);
+        AtomicInteger queuedInvocations = new AtomicInteger();
+        when(connectionTesting.test(any(TestConnectionReq.class))).thenAnswer(invocation -> {
+            TestConnectionReq req = invocation.getArgument(0);
+            if (Long.valueOf(1L).equals(req.getId())) {
+                occupyStarted.countDown();
+                awaitIgnoringInterrupt(occupyRelease);
+                return ConnectionTestResult.success(null);
+            }
+            queuedInvocations.incrementAndGet();
+            return ConnectionTestResult.success(null);
+        });
+
+        ConnectionConfig occupying = newConnection(1L);
+        ConnectionConfig queued = newConnection(2L);
+        statusManager.getAndRefreshStatus(occupying);
+        try {
+            Assert.assertTrue(occupyStarted.await(5, TimeUnit.SECONDS));
+
+            CheckState queuedState = statusManager.getAndRefreshStatus(queued);
+            Assert.assertTrue(queuedState.isInFlight());
+            Assert.assertEquals(ConnectionStatus.TESTING, queuedState.getStatus());
+
+            TimeUnit.SECONDS.sleep(2L);
+            CheckState stillQueued = statusManager.getAndRefreshStatus(queued);
+            Assert.assertEquals("queued probe must not fail by hard timeout before call() starts",
+                    ConnectionStatus.TESTING, stillQueued.getStatus());
+            Assert.assertEquals(0, stillQueued.getConsecutiveFailures());
+            Assert.assertEquals(0, queuedInvocations.get());
+            Assert.assertTrue(stillQueued.isInFlight());
+        } finally {
+            occupyRelease.countDown();
+        }
+        TimeUnit.SECONDS.sleep(1L);
+        CheckState afterStart = statusManager.getAndRefreshStatus(queued);
+        Assert.assertEquals(ConnectionStatus.ACTIVE, afterStart.getStatus());
+        Assert.assertEquals(1, queuedInvocations.get());
     }
 
     @Test
@@ -257,6 +386,14 @@ public class ConnectionStatusManagerTest {
         Assert.assertEquals("10000", params.get("socketTimeout"));
         Assert.assertEquals("5000", props.getProperty("connectTimeout"));
         Assert.assertEquals("10000", props.getProperty("socketTimeout"));
+
+        Map<String, String> clickHouseParams = new HashMap<>();
+        Properties clickHouseProps = new Properties();
+        testing.applySocketTimeouts(DialectType.CLICKHOUSE, clickHouseParams, clickHouseProps);
+        Assert.assertEquals("5000", clickHouseParams.get("connectTimeout"));
+        Assert.assertEquals("10000", clickHouseParams.get("socketTimeout"));
+        Assert.assertEquals("5000", clickHouseProps.getProperty("connectTimeout"));
+        Assert.assertEquals("10000", clickHouseProps.getProperty("socketTimeout"));
     }
 
     @Test
@@ -342,11 +479,62 @@ public class ConnectionStatusManagerTest {
         Assert.assertEquals("10000", emptyParams.get("socketTimeout"));
         Assert.assertEquals("5000", emptyProps.getProperty("connectTimeout"));
         Assert.assertEquals("10000", emptyProps.getProperty("socketTimeout"));
+
+        Map<String, String> clickHouseUserParams = new HashMap<>();
+        clickHouseUserParams.put("connectTimeout", "3000");
+        clickHouseUserParams.put("socketTimeout", "8000");
+        Properties clickHouseUserProps = new Properties();
+        clickHouseUserProps.setProperty("connectTimeout", "3000");
+        clickHouseUserProps.setProperty("socketTimeout", "8000");
+        testing.applySocketTimeouts(DialectType.CLICKHOUSE, clickHouseUserParams, clickHouseUserProps);
+        Assert.assertEquals("3000", clickHouseUserParams.get("connectTimeout"));
+        Assert.assertEquals("8000", clickHouseUserParams.get("socketTimeout"));
+        Assert.assertEquals("3000", clickHouseUserProps.getProperty("connectTimeout"));
+        Assert.assertEquals("8000", clickHouseUserProps.getProperty("socketTimeout"));
+
+        Map<String, String> clickHouseMissingParams = new HashMap<>();
+        Properties clickHouseMissingProps = new Properties();
+        testing.applySocketTimeouts(DialectType.CLICKHOUSE, clickHouseMissingParams, clickHouseMissingProps);
+        Assert.assertEquals("5000", clickHouseMissingParams.get("connectTimeout"));
+        Assert.assertEquals("10000", clickHouseMissingParams.get("socketTimeout"));
+    }
+
+    private void awaitIgnoringInterrupt(CountDownLatch latch) {
+        boolean interrupted = false;
+        while (true) {
+            try {
+                latch.await();
+                break;
+            } catch (InterruptedException ex) {
+                interrupted = true;
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private void replaceExecutorWithSingleThread() {
+        statusCheckExecutor.shutdown();
+        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(1);
+        executor.setMaxPoolSize(1);
+        executor.setQueueCapacity(200);
+        executor.setThreadNamePrefix("test-status-check-single-");
+        executor.setWaitForTasksToCompleteOnShutdown(true);
+        executor.setAwaitTerminationSeconds(5);
+        executor.initialize();
+        statusCheckExecutor = executor;
+        ReflectionTestUtils.setField(statusManager, "statusCheckExecutor", statusCheckExecutor);
     }
 
     private ConnectionConfig newConnection() {
+        return newConnection(1L);
+    }
+
+    private ConnectionConfig newConnection(long id) {
         ConnectionConfig connection = new ConnectionConfig();
-        connection.setId(1L);
+        connection.setId(id);
         Date now = new Date();
         connection.setCreateTime(now);
         connection.setUpdateTime(now);

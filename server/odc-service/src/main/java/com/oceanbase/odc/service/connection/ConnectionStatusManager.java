@@ -158,11 +158,13 @@ public class ConnectionStatusManager {
     private void submitCheckTask(ConnectionConfig connection, CheckState checkState, long currentTimeMillis) {
         checkState.inFlight = true;
         checkState.timedOut = false;
-        checkState.testingSinceMillis = currentTimeMillis;
+        checkState.probeGeneration++;
+        // Queue wait must not count toward stale-TESTING degrade; start when call() runs.
+        checkState.testingSinceMillis = 0L;
         if (checkState.status != ConnectionStatus.ACTIVE && checkState.status != ConnectionStatus.INACTIVE) {
             checkState.status = ConnectionStatus.TESTING;
         }
-        CheckTask checkTask = new CheckTask(connection, checkState);
+        CheckTask checkTask = new CheckTask(connection, checkState, checkState.probeGeneration);
         Future<ConnectionTestResult> future;
         try {
             future = statusCheckExecutor.submit(checkTask);
@@ -180,18 +182,21 @@ public class ConnectionStatusManager {
             }
             return;
         }
-        checkTask.attachTimeoutWatch(future);
+        checkTask.bindFuture(future);
     }
 
     private void maybeDegradeStaleTesting(CheckState checkState, long currentTimeMillis) {
         if (checkState.status != ConnectionStatus.TESTING) {
             return;
         }
-        long since = checkState.testingSinceMillis > 0 ? checkState.testingSinceMillis
-                : checkState.lastAccessTimeMillis;
-        if (since > 0 && currentTimeMillis - since >= statusTestingMaxStaySeconds * 1000L) {
+        // testingSinceMillis stays 0 while the task is queued; skip until probe actually starts.
+        if (checkState.testingSinceMillis <= 0L) {
+            return;
+        }
+        if (currentTimeMillis - checkState.testingSinceMillis >= statusTestingMaxStaySeconds * 1000L) {
             checkState.status = ConnectionStatus.UNKNOWN;
-            log.info("Degrade stale TESTING status to UNKNOWN, stayMs={}", currentTimeMillis - since);
+            log.info("Degrade stale TESTING status to UNKNOWN, stayMs={}",
+                    currentTimeMillis - checkState.testingSinceMillis);
         }
     }
 
@@ -268,6 +273,9 @@ public class ConnectionStatusManager {
         @JsonIgnore
         @Getter(AccessLevel.NONE)
         private volatile boolean timedOut;
+        @JsonIgnore
+        @Getter(AccessLevel.NONE)
+        private long probeGeneration;
 
         public CheckState() {
             this.status = ConnectionStatus.TESTING;
@@ -317,22 +325,52 @@ public class ConnectionStatusManager {
         final CheckState checkState;
         final User user;
         final Long connectionId;
+        final long generation;
+        private volatile Future<ConnectionTestResult> future;
         private volatile ScheduledFuture<?> timeoutFuture;
+        private volatile boolean executionStarted;
+        private volatile boolean executionFinished;
 
-        CheckTask(ConnectionConfig connection, CheckState checkState) {
+        CheckTask(ConnectionConfig connection, CheckState checkState, long generation) {
             this.testConnectionReq = buildTestConnectionReq(connection);
             this.user = authenticationFacade.currentUser();
             this.checkState = checkState;
             this.connectionId = connection.getId();
+            this.generation = generation;
         }
 
-        void attachTimeoutWatch(Future<ConnectionTestResult> future) {
-            this.timeoutFuture = timeoutScheduler.schedule(() -> onHardTimeout(future),
-                    statusCheckTimeoutSeconds, TimeUnit.SECONDS);
+        void bindFuture(Future<ConnectionTestResult> future) {
+            this.future = future;
+            tryAttachTimeoutWatch();
+        }
+
+        private void markExecutionStarted() {
+            this.executionStarted = true;
+            long now = systemTimeService.currentTimeMillis();
+            synchronized (checkState) {
+                if (this.generation == checkState.probeGeneration) {
+                    checkState.testingSinceMillis = now;
+                }
+            }
+            tryAttachTimeoutWatch();
+        }
+
+        private void tryAttachTimeoutWatch() {
+            Future<ConnectionTestResult> boundFuture = this.future;
+            if (!this.executionStarted || this.executionFinished || boundFuture == null) {
+                return;
+            }
+            synchronized (this) {
+                if (this.timeoutFuture != null || this.executionFinished) {
+                    return;
+                }
+                this.timeoutFuture = timeoutScheduler.schedule(() -> onHardTimeout(boundFuture),
+                        statusCheckTimeoutSeconds, TimeUnit.SECONDS);
+            }
         }
 
         private void onHardTimeout(Future<ConnectionTestResult> future) {
-            if (future.isDone()) {
+            if (this.executionFinished || future.isDone()) {
                 return;
             }
             boolean cancelled = future.cancel(true);
@@ -340,46 +378,74 @@ public class ConnectionStatusManager {
                     connectionId, cancelled, statusCheckTimeoutSeconds);
             long now = systemTimeService.currentTimeMillis();
             synchronized (checkState) {
+                if (this.executionFinished || this.generation != checkState.probeGeneration) {
+                    return;
+                }
                 checkState.timedOut = true;
                 checkState.status = ConnectionStatus.INACTIVE;
                 checkState.errorCode = null;
                 checkState.args = null;
                 applyFailureBackoff(checkState, now);
-                checkState.inFlight = false;
+                // Keep inFlight until this CheckTask actually exits.
             }
         }
 
         @Override
         public ConnectionTestResult call() {
-            ConnectionTestResult result;
+            markExecutionStarted();
+            ConnectionTestResult result = null;
             try {
-                if (this.user != null) {
-                    SecurityContextUtils.setCurrentUser(this.user);
+                try {
+                    if (this.user != null) {
+                        SecurityContextUtils.setCurrentUser(this.user);
+                    }
+                    result = connectionTesting.test(this.testConnectionReq);
+                } catch (Exception e) {
+                    result = new ConnectionTestResult(TestResult.unknownError(e), null);
+                    log.info("Test connection failed, connectionId={}, reason={}, rootCause={}",
+                            connectionId, e.getMessage(), ExceptionUtils.getRootCauseReason(e));
                 }
-                result = connectionTesting.test(this.testConnectionReq);
-            } catch (Exception e) {
-                result = new ConnectionTestResult(TestResult.unknownError(e), null);
-                log.info("Test connection failed, connectionId={}, reason={}, rootCause={}",
-                        connectionId, e.getMessage(), ExceptionUtils.getRootCauseReason(e));
+                applyProbeResult(result);
+                return result;
+            } catch (Error error) {
+                applyProbeError();
+                throw error;
             } finally {
                 SecurityContextUtils.clear();
+                synchronized (checkState) {
+                    this.executionFinished = true;
+                    if (this.generation == checkState.probeGeneration) {
+                        checkState.inFlight = false;
+                    }
+                }
+                cancelTimeoutWatch();
             }
+        }
+
+        private void applyProbeResult(ConnectionTestResult result) {
             long now = systemTimeService.currentTimeMillis();
             synchronized (checkState) {
-                if (checkState.timedOut) {
-                    checkState.inFlight = false;
+                if (this.generation != checkState.probeGeneration || checkState.timedOut) {
+                    return;
+                }
+                this.checkState.refresh(result);
+                if (result.isActive()) {
+                    applySuccessInterval(checkState, now);
                 } else {
-                    this.checkState.refresh(result);
-                    if (result.isActive()) {
-                        applySuccessInterval(checkState, now);
-                    } else {
-                        applyFailureBackoff(checkState, now);
-                    }
-                    checkState.inFlight = false;
+                    applyFailureBackoff(checkState, now);
                 }
             }
-            cancelTimeoutWatch();
-            return result;
+        }
+
+        private void applyProbeError() {
+            long now = systemTimeService.currentTimeMillis();
+            synchronized (checkState) {
+                if (this.generation != checkState.probeGeneration || checkState.timedOut) {
+                    return;
+                }
+                checkState.status = ConnectionStatus.INACTIVE;
+                applyFailureBackoff(checkState, now);
+            }
         }
 
         private void cancelTimeoutWatch() {
