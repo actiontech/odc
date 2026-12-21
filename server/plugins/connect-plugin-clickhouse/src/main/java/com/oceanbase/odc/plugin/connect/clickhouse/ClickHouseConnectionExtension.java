@@ -98,6 +98,8 @@ public class ClickHouseConnectionExtension extends OBMySQLConnectionExtension {
                         || "compress".equalsIgnoreCase(entry.getKey())
                         || "socket_timeout".equalsIgnoreCase(entry.getKey())
                         || "connect_timeout".equalsIgnoreCase(entry.getKey())
+                        || "socketTimeout".equalsIgnoreCase(entry.getKey())
+                        || "connectTimeout".equalsIgnoreCase(entry.getKey())
                         || "server_version".equalsIgnoreCase(entry.getKey())
                         || "server_time_zone".equalsIgnoreCase(entry.getKey())
                         || "format".equalsIgnoreCase(entry.getKey())
@@ -105,8 +107,33 @@ public class ClickHouseConnectionExtension extends OBMySQLConnectionExtension {
                     clickhouseParams.put(entry.getKey(), entry.getValue());
                 }
             }
+            // clickhouse-jdbc 0.4.6 reads connect_timeout / socket_timeout. ConnectionTesting
+            // injects camelCase keys; map them onto driver keys unless the user already set
+            // the underscore form.
+            applyDriverTimeout(clickhouseParams, jdbcUrlParams, "connect_timeout", "connectTimeout");
+            applyDriverTimeout(clickhouseParams, jdbcUrlParams, "socket_timeout", "socketTimeout");
         }
         return clickhouseParams;
+    }
+
+    private static void applyDriverTimeout(Map<String, String> clickhouseParams, Map<String, String> jdbcUrlParams,
+            String driverKey, String camelKey) {
+        String driverValue = firstIgnoreCase(jdbcUrlParams, driverKey);
+        if (driverValue == null) {
+            driverValue = firstIgnoreCase(jdbcUrlParams, camelKey);
+        }
+        if (driverValue != null) {
+            clickhouseParams.put(driverKey, driverValue);
+        }
+    }
+
+    private static String firstIgnoreCase(Map<String, String> params, String key) {
+        for (Map.Entry<String, String> entry : params.entrySet()) {
+            if (entry.getKey() != null && key.equalsIgnoreCase(entry.getKey()) && entry.getValue() != null) {
+                return entry.getValue();
+            }
+        }
+        return null;
     }
 
     @Override
@@ -125,6 +152,7 @@ public class ClickHouseConnectionExtension extends OBMySQLConnectionExtension {
         try {
             Class<?> driverClass = Class.forName(getDriverClassName(), true, getClass().getClassLoader());
             Driver driver = (Driver) driverClass.getDeclaredConstructor().newInstance();
+            applyDriverTimeoutsToProperties(properties);
             try (Connection connection = driver.connect(jdbcUrl, properties)) {
                 if (connection == null) {
                     return TestResult.unknownError(
@@ -156,5 +184,27 @@ public class ClickHouseConnectionExtension extends OBMySQLConnectionExtension {
     @Override
     public JdbcUrlParser getConnectionInfo(@NonNull String jdbcUrl, String userName) throws SQLException {
         return new ClickHouseJdbcUrlParser(jdbcUrl);
+    }
+
+    /**
+     * Copy camelCase timeouts onto driver keys when the driver key is absent, so Properties used by
+     * {@code driver.connect} honor ConnectionTesting injection without overwriting user values.
+     */
+    static void applyDriverTimeoutsToProperties(Properties properties) {
+        if (properties == null) {
+            return;
+        }
+        copyTimeoutPropertyIfAbsent(properties, "connect_timeout", "connectTimeout");
+        copyTimeoutPropertyIfAbsent(properties, "socket_timeout", "socketTimeout");
+    }
+
+    private static void copyTimeoutPropertyIfAbsent(Properties properties, String driverKey, String camelKey) {
+        if (properties.getProperty(driverKey) != null) {
+            return;
+        }
+        String camelValue = properties.getProperty(camelKey);
+        if (camelValue != null) {
+            properties.setProperty(driverKey, camelValue);
+        }
     }
 }
