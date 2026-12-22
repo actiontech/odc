@@ -387,6 +387,14 @@ public class ConnectionStatusManagerTest {
         Assert.assertEquals("5000", props.getProperty("connectTimeout"));
         Assert.assertEquals("10000", props.getProperty("socketTimeout"));
 
+        Map<String, String> obMysqlParams = new HashMap<>();
+        Properties obMysqlProps = new Properties();
+        testing.applySocketTimeouts(DialectType.OB_MYSQL, obMysqlParams, obMysqlProps);
+        Assert.assertEquals("5000", obMysqlParams.get("connectTimeout"));
+        Assert.assertEquals("10000", obMysqlParams.get("socketTimeout"));
+        Assert.assertEquals("5000", obMysqlProps.getProperty("connectTimeout"));
+        Assert.assertEquals("10000", obMysqlProps.getProperty("socketTimeout"));
+
         Map<String, String> clickHouseParams = new HashMap<>();
         Properties clickHouseProps = new Properties();
         testing.applySocketTimeouts(DialectType.CLICKHOUSE, clickHouseParams, clickHouseProps);
@@ -421,6 +429,71 @@ public class ConnectionStatusManagerTest {
     }
 
     @Test
+    public void applySocketTimeouts_ObOracle_UsesMillisKeys() {
+        ConnectionTesting testing = new ConnectionTesting();
+        ReflectionTestUtils.setField(testing, "connectTimeoutMillis", 5000);
+        ReflectionTestUtils.setField(testing, "socketTimeoutMillis", 10000);
+        Map<String, String> params = new HashMap<>();
+        Properties props = new Properties();
+        testing.applySocketTimeouts(DialectType.OB_ORACLE, params, props);
+        Assert.assertEquals("5000", params.get("connectTimeout"));
+        Assert.assertEquals("10000", params.get("socketTimeout"));
+        Assert.assertEquals("5000", props.getProperty("connectTimeout"));
+        Assert.assertEquals("10000", props.getProperty("socketTimeout"));
+        Assert.assertNull(params.get("oracle.net.CONNECT_TIMEOUT"));
+        Assert.assertNull(params.get("oracle.jdbc.ReadTimeout"));
+        Assert.assertNull(props.getProperty("oracle.net.CONNECT_TIMEOUT"));
+        Assert.assertNull(props.getProperty("oracle.jdbc.ReadTimeout"));
+    }
+
+    @Test
+    public void applySocketTimeouts_ObOracle_ConfiguredAndUserTimeouts_NotPinnedToTenSeconds() {
+        ConnectionTesting testing = new ConnectionTesting();
+        ReflectionTestUtils.setField(testing, "connectTimeoutMillis", 3000);
+        ReflectionTestUtils.setField(testing, "socketTimeoutMillis", 7000);
+
+        Map<String, String> configuredParams = new HashMap<>();
+        Properties configuredProps = new Properties();
+        testing.applySocketTimeouts(DialectType.OB_ORACLE, configuredParams, configuredProps);
+        Assert.assertEquals("3000", configuredParams.get("connectTimeout"));
+        Assert.assertEquals("7000", configuredParams.get("socketTimeout"));
+        Assert.assertEquals("3000", configuredProps.getProperty("connectTimeout"));
+        Assert.assertEquals("7000", configuredProps.getProperty("socketTimeout"));
+        keepPluginTimeoutIfAbsent(configuredProps, "connectTimeout");
+        keepPluginTimeoutIfAbsent(configuredProps, "socketTimeout");
+        Assert.assertEquals("3000", configuredProps.getProperty("connectTimeout"));
+        Assert.assertEquals("7000", configuredProps.getProperty("socketTimeout"));
+        Assert.assertNull(configuredProps.getProperty("oracle.net.CONNECT_TIMEOUT"));
+
+        Map<String, String> userParams = new HashMap<>();
+        userParams.put("connectTimeout", "2500");
+        userParams.put("socketTimeout", "9000");
+        Properties userProps = new Properties();
+        userProps.setProperty("connectTimeout", "2500");
+        userProps.setProperty("socketTimeout", "9000");
+        testing.applySocketTimeouts(DialectType.OB_ORACLE, userParams, userProps);
+        Assert.assertEquals("2500", userParams.get("connectTimeout"));
+        Assert.assertEquals("9000", userParams.get("socketTimeout"));
+        Assert.assertEquals("2500", userProps.getProperty("connectTimeout"));
+        Assert.assertEquals("9000", userProps.getProperty("socketTimeout"));
+        keepPluginTimeoutIfAbsent(userProps, "connectTimeout");
+        keepPluginTimeoutIfAbsent(userProps, "socketTimeout");
+        Assert.assertEquals("2500", userProps.getProperty("connectTimeout"));
+        Assert.assertEquals("9000", userProps.getProperty("socketTimeout"));
+        Assert.assertNull(userProps.getProperty("oracle.net.CONNECT_TIMEOUT"));
+        Assert.assertNull(userProps.getProperty("oracle.jdbc.ReadTimeout"));
+    }
+
+    /**
+     * Same missing-key fallback as OB plugin {@code putTimeoutIfAbsent}: keep injected values.
+     */
+    private void keepPluginTimeoutIfAbsent(Properties properties, String key) {
+        if (properties != null && !properties.containsKey(key)) {
+            properties.setProperty(key, "10000");
+        }
+    }
+
+    @Test
     public void applySocketTimeouts_UserProvidedTimeouts_NotOverwritten() {
         ConnectionTesting testing = new ConnectionTesting();
         ReflectionTestUtils.setField(testing, "connectTimeoutMillis", 5000);
@@ -437,6 +510,18 @@ public class ConnectionStatusManagerTest {
         Assert.assertEquals("8000", mysqlParams.get("socketTimeout"));
         Assert.assertEquals("3000", mysqlProps.getProperty("connectTimeout"));
         Assert.assertEquals("8000", mysqlProps.getProperty("socketTimeout"));
+
+        Map<String, String> obMysqlParams = new HashMap<>();
+        obMysqlParams.put("connectTimeout", "3000");
+        obMysqlParams.put("socketTimeout", "8000");
+        Properties obMysqlProps = new Properties();
+        obMysqlProps.setProperty("connectTimeout", "3000");
+        obMysqlProps.setProperty("socketTimeout", "8000");
+        testing.applySocketTimeouts(DialectType.OB_MYSQL, obMysqlParams, obMysqlProps);
+        Assert.assertEquals("3000", obMysqlParams.get("connectTimeout"));
+        Assert.assertEquals("8000", obMysqlParams.get("socketTimeout"));
+        Assert.assertEquals("3000", obMysqlProps.getProperty("connectTimeout"));
+        Assert.assertEquals("8000", obMysqlProps.getProperty("socketTimeout"));
 
         Map<String, String> oracleParams = new HashMap<>();
         oracleParams.put("oracle.net.CONNECT_TIMEOUT", "2000");
@@ -479,6 +564,14 @@ public class ConnectionStatusManagerTest {
         Assert.assertEquals("10000", emptyParams.get("socketTimeout"));
         Assert.assertEquals("5000", emptyProps.getProperty("connectTimeout"));
         Assert.assertEquals("10000", emptyProps.getProperty("socketTimeout"));
+
+        Map<String, String> obMysqlMissingParams = new HashMap<>();
+        Properties obMysqlMissingProps = new Properties();
+        testing.applySocketTimeouts(DialectType.OB_MYSQL, obMysqlMissingParams, obMysqlMissingProps);
+        Assert.assertEquals("5000", obMysqlMissingParams.get("connectTimeout"));
+        Assert.assertEquals("10000", obMysqlMissingParams.get("socketTimeout"));
+        Assert.assertEquals("5000", obMysqlMissingProps.getProperty("connectTimeout"));
+        Assert.assertEquals("10000", obMysqlMissingProps.getProperty("socketTimeout"));
 
         Map<String, String> clickHouseUserParams = new HashMap<>();
         clickHouseUserParams.put("connectTimeout", "3000");

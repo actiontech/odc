@@ -295,6 +295,12 @@ public class ConnectionTesting {
             // PostgreSQL JDBC: connectTimeout / socketTimeout are in seconds.
             putTimeout(jdbcParams, properties, "connectTimeout", String.valueOf(connectSec));
             putTimeout(jdbcParams, properties, "socketTimeout", String.valueOf(socketSec));
+        } else if (dialect.isOceanbase()) {
+            // OceanBase JDBC (OB_MYSQL / OB_ORACLE / ODP) reads millisecond connectTimeout /
+            // socketTimeout. Must precede isOracle(): that helper also matches OB_ORACLE, whose
+            // client does not consume oracle.net.CONNECT_TIMEOUT / oracle.jdbc.ReadTimeout.
+            putTimeout(jdbcParams, properties, "connectTimeout", String.valueOf(connectMs));
+            putTimeout(jdbcParams, properties, "socketTimeout", String.valueOf(socketMs));
         } else if (dialect.isOracle()) {
             putTimeout(jdbcParams, properties, "oracle.net.CONNECT_TIMEOUT", String.valueOf(connectMs));
             putTimeout(jdbcParams, properties, "oracle.jdbc.ReadTimeout", String.valueOf(socketMs));
@@ -305,7 +311,7 @@ public class ConnectionTesting {
             putTimeout(jdbcParams, properties, "loginTimeout", String.valueOf(connectSec));
             putTimeout(jdbcParams, properties, "socketTimeout", String.valueOf(socketSec));
         } else {
-            // MySQL / OB / Doris / TiDB / ClickHouse / Hive / GBase / fallback: milliseconds.
+            // MySQL / Doris / TiDB / ClickHouse / Hive / GBase / fallback: milliseconds.
             putTimeout(jdbcParams, properties, "connectTimeout", String.valueOf(connectMs));
             putTimeout(jdbcParams, properties, "socketTimeout", String.valueOf(socketMs));
         }
