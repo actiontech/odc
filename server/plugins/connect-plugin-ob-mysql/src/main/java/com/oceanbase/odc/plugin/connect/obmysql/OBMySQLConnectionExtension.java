@@ -102,9 +102,17 @@ public class OBMySQLConnectionExtension implements ConnectionExtensionPoint {
          * 为了保险起见 socketTimeout 也一并设置。 且在 driver 的实现中，如果 properties 中设置某个参数，这个参数如果在 url 中再次出现，则会以 properties
          * 中设置的为准。
          */
-        properties.setProperty("socketTimeout", REACHABLE_TIMEOUT_MILLIS + "");
-        properties.setProperty("connectTimeout", REACHABLE_TIMEOUT_MILLIS + "");
+        // Keep injected odc.connect.test.* and user-provided timeouts. Fall back to 10000 only
+        // when the corresponding key is missing, so ConnectionTesting values are not pinned.
+        putTimeoutIfAbsent(properties, "socketTimeout");
+        putTimeoutIfAbsent(properties, "connectTimeout");
         return internalTest(jdbcUrl, properties, queryTimeout, initializers);
+    }
+
+    private static void putTimeoutIfAbsent(Properties properties, String key) {
+        if (properties != null && !properties.containsKey(key)) {
+            properties.setProperty(key, REACHABLE_TIMEOUT_MILLIS + "");
+        }
     }
 
     @Override

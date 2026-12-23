@@ -49,16 +49,28 @@ public class ScheduleConfiguration {
     @Bean(name = "connectionStatusCheckExecutor")
     public ThreadPoolTaskExecutor connectionStatusCheckExecutor() {
         ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
-        executor.setCorePoolSize(CORE_NUMBER * 2);
-        executor.setMaxPoolSize(CORE_NUMBER * 10);
-        executor.setQueueCapacity(0);
+        int corePoolSize = Math.max(CORE_NUMBER * 4, 16);
+        int maxPoolSize = Math.max(CORE_NUMBER * 10, corePoolSize);
+        executor.setCorePoolSize(corePoolSize);
+        executor.setMaxPoolSize(maxPoolSize);
+        executor.setAllowCoreThreadTimeOut(true);
+        executor.setKeepAliveSeconds(60);
+        // Bounded queue: absorb short bursts; reject with warn instead of silent DiscardPolicy.
+        executor.setQueueCapacity(200);
         executor.setThreadNamePrefix("connection-status-check-");
         executor.setWaitForTasksToCompleteOnShutdown(true);
         executor.setAwaitTerminationSeconds(5);
         executor.setTaskDecorator(new TraceDecorator<>());
-        executor.setRejectedExecutionHandler(new ThreadPoolExecutor.DiscardPolicy());
+        executor.setRejectedExecutionHandler((r, e) -> {
+            log.warn(
+                    "connectionStatusCheckExecutor rejected task, active={}, poolSize={}, queueSize={}, completed={}",
+                    e.getActiveCount(), e.getPoolSize(), e.getQueue().size(), e.getCompletedTaskCount());
+            throw new java.util.concurrent.RejectedExecutionException(
+                    "connectionStatusCheckExecutor queue is full");
+        });
         executor.initialize();
-        log.info("connectionStatusCheckExecutor initialized");
+        log.info("connectionStatusCheckExecutor initialized, corePoolSize={}, maxPoolSize={}, queueCapacity=200",
+                corePoolSize, maxPoolSize);
         return executor;
     }
 
