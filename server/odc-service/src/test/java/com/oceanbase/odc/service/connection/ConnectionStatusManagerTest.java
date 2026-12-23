@@ -590,6 +590,28 @@ public class ConnectionStatusManagerTest {
         testing.applySocketTimeouts(DialectType.CLICKHOUSE, clickHouseMissingParams, clickHouseMissingProps);
         Assert.assertEquals("5000", clickHouseMissingParams.get("connectTimeout"));
         Assert.assertEquals("10000", clickHouseMissingParams.get("socketTimeout"));
+
+        Map<String, String> gaussDbParams = new HashMap<>();
+        Properties gaussDbProps = new Properties();
+        testing.applySocketTimeouts(DialectType.GAUSSDB, gaussDbParams, gaussDbProps);
+        Assert.assertEquals("5", gaussDbParams.get("connectTimeout"));
+        Assert.assertEquals("10", gaussDbParams.get("socketTimeout"));
+        Assert.assertEquals("5", gaussDbProps.getProperty("connectTimeout"));
+        Assert.assertEquals("10", gaussDbProps.getProperty("socketTimeout"));
+    }
+
+    @Test
+    public void scheduleConfiguration_connectionStatusCheckExecutor_scalesBeforeQueueingOnSmallHosts() {
+        com.oceanbase.odc.config.ScheduleConfiguration config = new com.oceanbase.odc.config.ScheduleConfiguration();
+        ThreadPoolTaskExecutor executor = config.connectionStatusCheckExecutor();
+        try {
+            Assert.assertTrue("corePoolSize should be at least 16 so bad datasources do not stall healthy ones",
+                    executor.getCorePoolSize() >= 16);
+            Assert.assertTrue(executor.getMaxPoolSize() >= executor.getCorePoolSize());
+            Assert.assertTrue(executor.getThreadPoolExecutor().allowsCoreThreadTimeOut());
+        } finally {
+            executor.shutdown();
+        }
     }
 
     private void awaitIgnoringInterrupt(CountDownLatch latch) {

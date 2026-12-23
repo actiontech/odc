@@ -291,8 +291,8 @@ public class ConnectionTesting {
         int connectSec = Math.max(connectMs / 1000, 1);
         int socketSec = Math.max(socketMs / 1000, 1);
 
-        if (dialect.isPostgreSql() || dialect.isKingBase()) {
-            // PostgreSQL JDBC: connectTimeout / socketTimeout are in seconds.
+        if (dialect.isPgFamily() || dialect.isKingBase()) {
+            // PostgreSQL / GaussDB / KingBase JDBC: connectTimeout / socketTimeout are in seconds.
             putTimeout(jdbcParams, properties, "connectTimeout", String.valueOf(connectSec));
             putTimeout(jdbcParams, properties, "socketTimeout", String.valueOf(socketSec));
         } else if (dialect.isOceanbase()) {
